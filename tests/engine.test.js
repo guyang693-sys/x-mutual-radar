@@ -243,3 +243,199 @@ test('CSV 导出格式与特殊引号转义、JSON 备份导出与合并恢复',
 
   assert.throws(() => E.importBackup(sB, { foo: 'bar' }, 'merge'), /有效备份/);
 });
+
+test('v1.0 旧数据升级应自动从 mutualList 回填 mutualProfiles', () => {
+  const legacyV2 = {
+    version: 2,
+    mutual: { '1': 1000, '2': 1000 },
+    unfollowers: {},
+    whitelist: {},
+    nonFollowback: [],
+    mutualList: [
+      makeUser({ id: '1', screen_name: 'old_one', name: 'Old One' }),
+      makeUser({ id: '2', screen_name: 'old_two', name: 'Old Two' }),
+    ],
+    lastScanAt: 1000,
+    lastCount: 2,
+  };
+
+  const migrated = E.normalizeState(legacyV2);
+  assert.equal(migrated.version, 3);
+  assert.equal(migrated.mutualProfiles['1'].screen_name, 'old_one');
+  assert.equal(migrated.mutualProfiles['2'].name, 'Old Two');
+});
+
+test('同 ID 改名检测应忽略大小写差异且不重复写入相同改名记录', () => {
+  const t0 = 1700000000000;
+  const t1 = t0 + 10000;
+  const t2 = t0 + 20000;
+
+  const { nextState: s1 } = E.reconcileScan(
+    E.createEmptyState(),
+    [
+      makeUser({ id: '1', screen_name: 'AlphaUser', followedBy: true }),
+      makeUser({ id: '2', screen_name: 'BetaUser', followedBy: true }),
+    ],
+    { now: t0, endReached: true, partial: false }
+  );
+
+  // 1 仅大小写变化不记改名；2 改名成 Beta_New 且仍互关
+  const { nextState: s2, delta: d2 } = E.reconcileScan(
+    s1,
+    [
+      makeUser({ id: '1', screen_name: 'alphauser', followedBy: true }),
+      makeUser({ id: '2', screen_name: 'Beta_New', name: 'Beta New', followedBy: true }),
+    ],
+    { now: t1, endReached: true, partial: false }
+  );
+
+  assert.equal(d2.renamedCount, 1);
+  assert.equal(s2.renamedAccounts.length, 1);
+  assert.equal(s2.renamedAccounts[0].oldScreenName, 'BetaUser');
+  assert.equal(s2.renamedAccounts[0].newScreenName, 'Beta_New');
+  assert.equal(s2.renamedAccounts[0].followedBy, true);
+
+  // 再次扫描同一个新名字，不应重复记录
+  const { nextState: s3, delta: d3 } = E.reconcileScan(
+    s2,
+    [
+      makeUser({ id: '1', screen_name: 'alphauser', followedBy: true }),
+      makeUser({ id: '2', screen_name: 'Beta_New', name: 'Beta New', followedBy: true }),
+    ],
+    { now: t2, endReached: true, partial: false }
+  );
+  assert.equal(d3.renamedCount, 0);
+  assert.equal(s3.renamedAccounts.length, 1);
+});
+
+test('完整扫描应捕获凭空失联账号，且插件主动取关与部分扫描不会误报失联', () => {
+  const t0 = 1700000000000;
+  const t1 = t0 + 10000;
+  const t2 = t0 + 20000;
+
+  let { nextState: s1 } = E.reconcileScan(
+    E.createEmptyState(),
+    [
+      makeUser({ id: '1', screen_name: 'gone_friend', followedBy: true }),
+      makeUser({ id: '2', screen_name: 'plugin_unfollowed', followedBy: true }),
+      makeUser({ id: '3', screen_name: 'stay_friend', followedBy: true }),
+    ],
+    { now: t0, endReached: true, partial: false }
+  );
+
+  // 2 是我用插件主动取关的
+  s1 = E.recordUnfollow(s1, makeUser({ id: '2', screen_name: 'plugin_unfollowed' }), t0 + 3000);
+
+  // 部分扫描未扫到 1，不应误报为失联
+  const { nextState: sPartial } = E.reconcileScan(
+    s1,
+    [makeUser({ id: '3', screen_name: 'stay_friend', followedBy: true })],
+    { now: t1, endReached: false, partial: true }
+  );
+  assert.equal(Object.keys(sPartial.missingMutuals).length, 0);
+
+  // 完整扫描仍不见 1，则 1 记入失联，2 不会进入失联
+  const { nextState: s2, delta: d2 } = E.reconcileScan(
+    sPartial,
+    [makeUser({ id: '3', screen_name: 'stay_friend', followedBy: true })],
+    { now: t2, endReached: true, partial: false }
+  );
+  assert.equal(d2.newMissing, 1);
+  assert.ok(s2.missingMutuals['1']);
+  assert.equal(s2.missingMutuals['1'].reason, 'pending');
+  assert.equal(s2.missingMutuals['1'].screen_name, 'gone_friend');
+  assert.equal(s2.missingMutuals['2'], undefined);
+});
+
+test('classifyProbeResult 与 applyMissingProbeResult 应精准区分封禁/注销/拉黑/双向断开及回归清理', () => {
+  assert.equal(E.classifyProbeResult({ ok: true, status: 'suspended' }), 'suspended');
+  assert.equal(E.classifyProbeResult({ ok: true, status: 'deactivated' }), 'deactivated');
+  assert.equal(
+    E.classifyProbeResult({ ok: true, status: 'active', blockedBy: true, following: false, followedBy: false }),
+    'blocked'
+  );
+  assert.equal(
+    E.classifyProbeResult({ ok: true, status: 'active', blockedBy: false, following: false, followedBy: false }),
+    'disconnected'
+  );
+  assert.equal(E.classifyProbeResult({ ok: false, error: 'HTTP 500' }), 'unknown');
+
+  const t0 = 1700000000000;
+  let st = E.createEmptyState();
+  st.mutual['99'] = t0;
+  st.missingMutuals['99'] = {
+    id: '99',
+    screen_name: 'old_99',
+    name: 'Old 99',
+    detectedAt: t0,
+    reason: 'pending',
+    checkedAt: 0,
+    reasonDetail: '',
+  };
+
+  st = E.applyMissingProbeResult(
+    st,
+    '99',
+    { ok: true, status: 'active', blockedBy: true, following: false, followedBy: false, detail: '对方拉黑了你' },
+    t0 + 5000
+  );
+  assert.equal(st.missingMutuals['99'].reason, 'blocked');
+  assert.equal(st.missingMutuals['99'].reasonDetail, '对方拉黑了你');
+
+  // 如果后续重新扫描发现 99 回到了列表，应自动清除失联标记
+  const { nextState: restored } = E.reconcileScan(
+    st,
+    [makeUser({ id: '99', screen_name: 'old_99', followedBy: true })],
+    { now: t0 + 9000, endReached: true, partial: false }
+  );
+  assert.equal(restored.missingMutuals['99'], undefined);
+});
+
+test('失联/改名移除、专属 CSV 导出与 JSON merge 合并应正确工作', () => {
+  const t0 = 1700000000000;
+  let st = E.createEmptyState();
+  st.mutual['5'] = t0;
+  st.mutualProfiles['5'] = { id: '5', screen_name: 'miss5', name: 'Miss 5' };
+  st.missingMutuals['5'] = {
+    id: '5',
+    screen_name: 'miss5',
+    name: 'Miss 5',
+    followers: 300,
+    detectedAt: t0,
+    reason: 'suspended',
+    reasonDetail: '账号已被 X 封禁',
+  };
+  st.renamedAccounts = [
+    {
+      id: '6',
+      oldScreenName: 'before_6',
+      newScreenName: 'after_6',
+      oldName: 'Six',
+      newName: 'Six New',
+      followers: 888,
+      detectedAt: t0,
+      followedBy: true,
+    },
+  ];
+
+  const missCsv = E.buildCsv([st.missingMutuals['5']], 'missing', 'https://x.com');
+  assert.ok(missCsv.includes('"被封禁"'));
+  assert.ok(missCsv.includes('"@miss5"'));
+
+  const renCsv = E.buildCsv(st.renamedAccounts, 'renamed', 'https://x.com');
+  assert.ok(renCsv.includes('"@before_6"'));
+  assert.ok(renCsv.includes('"@after_6"'));
+  assert.ok(renCsv.includes('"仍在互关"'));
+
+  const backup = E.exportBackup(st, {});
+  const merged = E.importBackup(E.createEmptyState(), backup, 'merge');
+  assert.ok(merged.missingMutuals['5']);
+  assert.equal(merged.renamedAccounts.length, 1);
+
+  const afterDismissMissing = E.dismissMissingMutual(merged, '5');
+  assert.equal(afterDismissMissing.missingMutuals['5'], undefined);
+  assert.equal(afterDismissMissing.mutual['5'], undefined);
+
+  const afterDismissRename = E.dismissRenamedAccount(afterDismissMissing, '6');
+  assert.equal(afterDismissRename.renamedAccounts.length, 0);
+});

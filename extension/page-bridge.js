@@ -17,6 +17,7 @@
   const FALLBACK_FOLLOWING_QID = 'ath0FIohYC_c3Hj3SsxoCg';
   const QID_FOLLOWING_KEY = 'xmr_qid_following';
   const QID_PROFILE_KEY = 'xmr_qid_user_profile';
+  const QID_USER_BY_ID_KEY = 'xmr_qid_user_by_rest_id';
   const FOLLOWING_RE = /\/graphql\/([^/]+)\/Following(?:\?|$)/;
 
   let capturedBearer = null;
@@ -324,6 +325,22 @@
     if (discovered) {
       try {
         localStorage.setItem(QID_PROFILE_KEY, discovered);
+      } catch {}
+    }
+    return discovered;
+  }
+
+  async function resolveUserByRestIdQid(forceFresh) {
+    if (!forceFresh) {
+      try {
+        const cached = localStorage.getItem(QID_USER_BY_ID_KEY);
+        if (cached) return cached;
+      } catch {}
+    }
+    const discovered = await discoverQueryId('UserByRestId');
+    if (discovered) {
+      try {
+        localStorage.setItem(QID_USER_BY_ID_KEY, discovered);
       } catch {}
     }
     return discovered;
@@ -727,6 +744,145 @@
     };
   }
 
+  // ---------- 按数字 ID 核查失联账号状态（封禁 / 注销 / 拉黑 / 双向断开） ----------
+  async function probeUserById(userId) {
+    const uid = String(userId || '').trim();
+    if (!uid) return { ok: false, error: '缺少用户 ID' };
+
+    const features = {};
+    let rediscovered = false;
+    let qid = await resolveUserByRestIdQid(false);
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (!qid) {
+        qid = await resolveUserByRestIdQid(true);
+        if (!qid) return { ok: false, error: '未能定位 UserByRestId 接口' };
+      }
+
+      const url =
+        `${location.origin}/i/api/graphql/${qid}/UserByRestId?variables=` +
+        encodeURIComponent(JSON.stringify({ userId: uid, withSafetyModeUserFields: true })) +
+        `&features=${encodeURIComponent(JSON.stringify(features))}`;
+
+      let res = null;
+      try {
+        res = await origFetch(url, {
+          credentials: 'include',
+          headers: buildApiHeaders(),
+        });
+      } catch (err) {
+        return { ok: false, error: '网络请求失败：' + String(err) };
+      }
+
+      if (res.status === 429) {
+        markRateLimited(res.headers.get('x-rate-limit-reset'));
+        return {
+          ok: false,
+          status: 429,
+          rateLimited: true,
+          error: '触发 X 频率限制 (429)',
+        };
+      }
+
+      let json = null;
+      try {
+        json = await res.json();
+      } catch {}
+
+      if ((res.status === 400 || res.status === 404) && !rediscovered) {
+        const msg = (json && json.errors && json.errors[0] && json.errors[0].message) || '';
+        const missing = msg.match(/cannot be null:\s*(.+)$/);
+        if (missing) {
+          missing[1].split(',').forEach((k) => {
+            const key = k.trim();
+            if (key) features[key] = true;
+          });
+          continue;
+        }
+        rediscovered = true;
+        qid = await resolveUserByRestIdQid(true);
+        continue;
+      }
+
+      if (!res.ok) {
+        const msg = (json && json.errors && json.errors[0] && json.errors[0].message) || '';
+        const missing = msg.match(/cannot be null:\s*(.+)$/);
+        if (missing) {
+          missing[1].split(',').forEach((k) => {
+            const key = k.trim();
+            if (key) features[key] = true;
+          });
+          continue;
+        }
+        return { ok: false, status: res.status, error: msg || 'HTTP ' + res.status };
+      }
+
+      const rawResult = json && json.data && json.data.user && json.data.user.result;
+      if (!rawResult) {
+        return {
+          ok: true,
+          status: 'deactivated',
+          detail: '账号不存在或已注销',
+        };
+      }
+
+      if (rawResult.__typename === 'UserUnavailable') {
+        const reason = String(rawResult.reason || '');
+        const msg = String(rawResult.message || '');
+        if (/suspend/i.test(reason) || /suspend/i.test(msg)) {
+          return {
+            ok: true,
+            status: 'suspended',
+            detail: msg || '账号已被 X 封禁',
+          };
+        }
+        return {
+          ok: true,
+          status: 'deactivated',
+          detail: msg || reason || '账号已停用或不可用',
+        };
+      }
+
+      const node =
+        rawResult.__typename === 'UserWithVisibilityResults' && rawResult.user
+          ? rawResult.user
+          : rawResult;
+
+      if (!node || !node.rest_id) {
+        return {
+          ok: true,
+          status: 'deactivated',
+          detail: '账号已不可访问或已停用',
+        };
+      }
+
+      const L = node.legacy || {};
+      const C = node.core || {};
+      const RP = node.relationship_perspectives || {};
+      const blockedBy = !!(RP.blocked_by !== undefined ? RP.blocked_by : L.blocked_by);
+      const following = !!(RP.following !== undefined ? RP.following : L.following);
+      const followedBy = !!(RP.followed_by !== undefined ? RP.followed_by : L.followed_by);
+
+      let detail = '';
+      if (blockedBy) detail = '对方拉黑了你';
+      else if (!following && !followedBy) detail = '双方已解除关注（手动取关或软拉黑）';
+
+      return {
+        ok: true,
+        status: 'active',
+        blockedBy,
+        following,
+        followedBy,
+        screen_name: C.screen_name || L.screen_name || '',
+        name: C.name || L.name || '',
+        avatar: (node.avatar && node.avatar.image_url) || L.profile_image_url_https || '',
+        detail,
+      };
+    }
+
+    return { ok: false, error: '接口重试次数已耗尽' };
+  }
+
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data || event.data.source !== SRC_IN) return;
     const msg = event.data;
@@ -749,6 +905,10 @@
     } else if (msg.type === 'viewerInfo') {
       getViewerInfo(String(msg.viewerId || '')).then((res) =>
         post('viewerInfoResult', { reqId: msg.reqId, ...res })
+      );
+    } else if (msg.type === 'probeUserById') {
+      probeUserById(String(msg.id || '')).then((res) =>
+        post('probeUserByIdResult', { reqId: msg.reqId, ...res })
       );
     }
   });

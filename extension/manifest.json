@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "互关雷达 for X (X Mutual Radar)",
   "short_name": "互关雷达",
-  "version": "1.0.0",
-  "description": "纯本地运行的 X（Twitter）互关检测与防风控管理工具：识别真取关与异常账号、支持白名单保护、每日取关配额、多维筛选与 JSON 备份恢复。",
+  "version": "1.1.0",
+  "description": "纯本地运行的 X（Twitter）互关检测与防风控管理工具：区分真取关、账号受限、被封禁、已注销、被拉黑与改名追踪，支持白名单保护、每日配额与 JSON 备份。",
   "permissions": [
     "storage"
   ],

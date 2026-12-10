@@ -439,18 +439,19 @@
 
 .xmr-kinds {
   display: flex;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px;
   padding: 7px 14px;
   border-bottom: 1px solid var(--xmr-border);
 }
 
 .xmr-kinds button {
-  padding: 4px 10px;
+  padding: 4px 9px;
   border-radius: 999px;
   border: 1px solid var(--xmr-border);
   background: transparent;
   color: var(--xmr-muted);
-  font-size: 12px;
+  font-size: 11px;
   cursor: pointer;
 }
 
@@ -458,6 +459,18 @@
   background: var(--xmr-fg);
   color: var(--xmr-bg);
   border-color: var(--xmr-fg);
+}
+
+.xmr-missing-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 14px;
+  background: var(--xmr-bg-soft);
+  border-bottom: 1px solid var(--xmr-border);
+  font-size: 11px;
+  color: var(--xmr-muted);
 }
 
 .xmr-filters {
@@ -587,8 +600,41 @@
   color: var(--xmr-warn);
 }
 
+.xmr-tag.danger {
+  background: rgba(244, 33, 46, 0.14);
+  color: var(--xmr-danger);
+}
+
+.xmr-tag.blocked {
+  background: rgba(190, 18, 60, 0.18);
+  color: #fb7185;
+}
+
+.xmr-tag.ok {
+  background: rgba(0, 186, 124, 0.15);
+  color: var(--xmr-ok);
+}
+
 .xmr-tag.muted {
   opacity: 0.85;
+}
+
+.xmr-rename-diff {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.xmr-rename-old {
+  color: var(--xmr-muted);
+  text-decoration: line-through;
+}
+
+.xmr-rename-arrow {
+  color: var(--xmr-pri);
+  font-weight: 700;
 }
 
 .xmr-handle {

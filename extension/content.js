@@ -225,7 +225,7 @@
     myHandle: '',
     myFollowingCount: 0,
     tab: 'unf', // 'unf' | 'nfb' | 'mut' | 'wl' | 'set'
-    kind: 'real', // 'real' | 'odd'
+    kind: 'real', // 'real' | 'odd' | 'missing' | 'renamed'
     blueFilter: 'all', // 'all' | 'blue' | 'nonblue'
     followerRange: 'all',
     flagFilter: 'all',
@@ -236,6 +236,8 @@
     limit: PAGE_SIZE,
     shownList: [],
     scanning: false,
+    probing: false,
+    stopProbe: false,
     bulk: false,
     stopBulk: false,
     progressMsg: '',
@@ -443,13 +445,21 @@
     const realUnfCount = Object.values(S.st.unfollowers).filter(
       (u) => !S.st.whitelist[u.id] && E.classifyAccountState(u) === 'real'
     ).length;
+    const missCount = Object.keys(S.st.missingMutuals || {}).length;
+    const renCount = (S.st.renamedAccounts || []).length;
     R.fabBadge.hidden = !realUnfCount || S.scanning;
     R.fabBadge.textContent = realUnfCount > 99 ? '99+' : String(realUnfCount);
-    R.fabTip.textContent = S.scanning
-      ? '扫描中…'
-      : realUnfCount
-      ? `${realUnfCount} 人取关了你`
-      : '互关雷达';
+    if (S.scanning) {
+      R.fabTip.textContent = '扫描中…';
+    } else if (realUnfCount || missCount || renCount) {
+      const tips = [];
+      if (realUnfCount) tips.push(`${realUnfCount} 真取关`);
+      if (missCount) tips.push(`${missCount} 失联`);
+      if (renCount) tips.push(`${renCount} 改名`);
+      R.fabTip.textContent = tips.join(' · ');
+    } else {
+      R.fabTip.textContent = '互关雷达（可拖动）';
+    }
   }
 
   function setFabProgress(pct, count) {
@@ -525,7 +535,7 @@
     h(
       'div',
       null,
-      h('div', { class: 'xmr-title' }, '互关雷达 for X', h('span', { class: 'xmr-ver' }, 'v1.0')),
+      h('div', { class: 'xmr-title' }, '互关雷达 for X', h('span', { class: 'xmr-ver' }, 'v1.1')),
       ref('sub', h('div', { class: 'xmr-sub' }))
     ),
     h(
@@ -636,7 +646,7 @@
         h('button', { type: 'button', onclick: () => setTab('set') }, '设置与日志')
       )
     ),
-    // 真取关 / 账号异常子切换
+    // 取关子切换：真取关 / 账号异常 / 已失联 / 已改名
     ref(
       'kinds',
       h(
@@ -647,7 +657,7 @@
           h(
             'button',
             { type: 'button', class: 'on', onclick: () => setKind('real') },
-            '真的取关 ',
+            '真取关 ',
             ref('cReal', h('b', null, '0'))
           )
         ),
@@ -662,6 +672,49 @@
             },
             '账号异常 ',
             ref('cOdd', h('b', null, '0'))
+          )
+        ),
+        ref(
+          'kindMissing',
+          h(
+            'button',
+            {
+              type: 'button',
+              title: '曾经互关但从关注列表中消失的账号（可按 ID 核查封禁 / 注销 / 拉黑 / 双向断开）',
+              onclick: () => setKind('missing'),
+            },
+            '已失联 ',
+            ref('cMissing', h('b', null, '0'))
+          )
+        ),
+        ref(
+          'kindRenamed',
+          h(
+            'button',
+            {
+              type: 'button',
+              title: '未取关但更换了 @用户名 的互关账号',
+              onclick: () => setKind('renamed'),
+            },
+            '已改名 ',
+            ref('cRenamed', h('b', null, '0'))
+          )
+        )
+      )
+    ),
+    // 已失联核查操作栏
+    ref(
+      'missingBar',
+      h(
+        'div',
+        { class: 'xmr-missing-bar', hidden: true },
+        ref('missingNote', h('span', null, '点击按钮按数字 ID 核查真实失联原因')),
+        ref(
+          'probeAllBtn',
+          h(
+            'button',
+            { class: 'xmr-btn sm pri', type: 'button', onclick: () => probeAllMissing() },
+            '一键核查失联原因'
           )
         )
       )
@@ -689,83 +742,86 @@
             })
           )
         ),
-        h(
-          'div',
-          { class: 'xmr-filter-row xmr-selects' },
-          ref(
-            'blueSel',
-            h(
-              'select',
-              {
-                class: 'xmr-sel',
-                onchange: (e) => {
-                  S.blueFilter = e.target.value;
-                  resetPaging();
-                  render();
+        ref(
+          'selectsRow',
+          h(
+            'div',
+            { class: 'xmr-filter-row xmr-selects' },
+            ref(
+              'blueSel',
+              h(
+                'select',
+                {
+                  class: 'xmr-sel',
+                  onchange: (e) => {
+                    S.blueFilter = e.target.value;
+                    resetPaging();
+                    render();
+                  },
                 },
-              },
-              h('option', { value: 'all' }, '认证：全部'),
-              h('option', { value: 'blue' }, '仅看蓝V'),
-              h('option', { value: 'nonblue' }, '仅非蓝V')
-            )
-          ),
-          ref(
-            'followerSel',
-            h(
-              'select',
-              {
-                class: 'xmr-sel',
-                onchange: (e) => {
-                  S.followerRange = e.target.value;
-                  resetPaging();
-                  render();
+                h('option', { value: 'all' }, '认证：全部'),
+                h('option', { value: 'blue' }, '仅看蓝V'),
+                h('option', { value: 'nonblue' }, '仅非蓝V')
+              )
+            ),
+            ref(
+              'followerSel',
+              h(
+                'select',
+                {
+                  class: 'xmr-sel',
+                  onchange: (e) => {
+                    S.followerRange = e.target.value;
+                    resetPaging();
+                    render();
+                  },
                 },
-              },
-              h('option', { value: 'all' }, '粉丝：不限'),
-              h('option', { value: 'lt1k' }, '< 1千粉丝'),
-              h('option', { value: '1k_10k' }, '1千 - 1万'),
-              h('option', { value: '10k_100k' }, '1万 - 10万'),
-              h('option', { value: 'gt100k' }, '> 10万大V')
-            )
-          ),
-          ref(
-            'flagSel',
-            h(
-              'select',
-              {
-                class: 'xmr-sel',
-                onchange: (e) => {
-                  S.flagFilter = e.target.value;
-                  resetPaging();
-                  render();
+                h('option', { value: 'all' }, '粉丝：不限'),
+                h('option', { value: 'lt1k' }, '< 1千粉丝'),
+                h('option', { value: '1k_10k' }, '1千 - 1万'),
+                h('option', { value: '10k_100k' }, '1万 - 10万'),
+                h('option', { value: 'gt100k' }, '> 10万大V')
+              )
+            ),
+            ref(
+              'flagSel',
+              h(
+                'select',
+                {
+                  class: 'xmr-sel',
+                  onchange: (e) => {
+                    S.flagFilter = e.target.value;
+                    resetPaging();
+                    render();
+                  },
                 },
-              },
-              h('option', { value: 'all' }, '特征：全部'),
-              h('option', { value: 'zeroTweets' }, '0 推文'),
-              h('option', { value: 'noBio' }, '无简介'),
-              h('option', { value: 'defaultAvatar' }, '默认头像'),
-              h('option', { value: 'protected' }, '锁推账号'),
-              h('option', { value: 'highRatio' }, '高关粉比'),
-              h('option', { value: 'restricted' }, '账号受限')
-            )
-          ),
-          ref(
-            'sortSel',
-            h(
-              'select',
-              {
-                class: 'xmr-sel',
-                onchange: (e) => {
-                  S.sortBy = e.target.value;
-                  resetPaging();
-                  render();
+                h('option', { value: 'all' }, '特征：全部'),
+                h('option', { value: 'zeroTweets' }, '0 推文'),
+                h('option', { value: 'noBio' }, '无简介'),
+                h('option', { value: 'defaultAvatar' }, '默认头像'),
+                h('option', { value: 'protected' }, '锁推账号'),
+                h('option', { value: 'highRatio' }, '高关粉比'),
+                h('option', { value: 'restricted' }, '账号受限')
+              )
+            ),
+            ref(
+              'sortSel',
+              h(
+                'select',
+                {
+                  class: 'xmr-sel',
+                  onchange: (e) => {
+                    S.sortBy = e.target.value;
+                    resetPaging();
+                    render();
+                  },
                 },
-              },
-              h('option', { value: 'detected_desc' }, '按发现时间'),
-              h('option', { value: 'followers_desc' }, '粉丝从高到低'),
-              h('option', { value: 'followers_asc' }, '粉丝从低到高'),
-              h('option', { value: 'tweets_asc' }, '推文从少到多'),
-              h('option', { value: 'following_desc' }, '关注数从高到低')
+                h('option', { value: 'detected_desc' }, '按发现时间'),
+                h('option', { value: 'followers_desc' }, '粉丝从高到低'),
+                h('option', { value: 'followers_asc' }, '粉丝从低到高'),
+                h('option', { value: 'tweets_asc' }, '推文从少到多'),
+                h('option', { value: 'following_desc' }, '关注数从高到低')
+              )
             )
           )
         )
@@ -884,6 +940,8 @@
     S.sel.clear();
     R.kindReal.classList.toggle('on', kind === 'real');
     R.kindOdd.classList.toggle('on', kind === 'odd');
+    R.kindMissing.classList.toggle('on', kind === 'missing');
+    R.kindRenamed.classList.toggle('on', kind === 'renamed');
     resetPaging();
     render();
   }
@@ -891,7 +949,11 @@
   function sourceListForTab(tab) {
     const st = S.st;
     if (!st) return [];
-    if (tab === 'unf') return Object.values(st.unfollowers);
+    if (tab === 'unf') {
+      if (S.kind === 'missing') return Object.values(st.missingMutuals || {});
+      if (S.kind === 'renamed') return st.renamedAccounts || [];
+      return Object.values(st.unfollowers);
+    }
     if (tab === 'nfb') return st.nonFollowback;
     if (tab === 'mut') return st.mutualList;
     if (tab === 'wl') return Object.values(st.whitelist);
@@ -899,6 +961,19 @@
   }
 
   function currentFilteredList() {
+    if (S.tab === 'unf' && (S.kind === 'missing' || S.kind === 'renamed')) {
+      const q = String(S.query || '').trim().toLowerCase();
+      let list = sourceListForTab('unf').slice();
+      if (q) {
+        list = list.filter((u) => {
+          const hay = `${u.name || ''} ${u.oldName || ''} ${u.newName || ''} ${u.screen_name || ''} ${
+            u.oldScreenName || ''
+          } ${u.newScreenName || ''} ${u.reasonDetail || ''}`.toLowerCase();
+          return hay.includes(q);
+        });
+      }
+      return list.sort((a, b) => (b.detectedAt || 0) - (a.detectedAt || 0));
+    }
     return E.filterAndSortUsers(sourceListForTab(S.tab), S.st, {
       tab: S.tab,
       kind: S.kind,
@@ -972,6 +1047,8 @@
       `新增互关 +${d.newMutuals}`,
       `重新回关 +${d.refollowed}`,
     ];
+    if (d.newMissing) parts.push(`已失联 +${d.newMissing}`);
+    if (d.renamedCount) parts.push(`已改名 +${d.renamedCount}`);
     if (d.partial) parts.push('（部分扫描）');
     R.deltaBanner.textContent = parts.join(' · ');
   }
@@ -997,7 +1074,170 @@
     return chips;
   }
 
+  const MISSING_REASON_META = {
+    pending: { label: '待核查', cls: 'warn', tip: '尚未按 ID 核查原因，可点击「核查」' },
+    suspended: { label: '被封禁', cls: 'danger', tip: '该账号已被 X 平台封禁' },
+    deactivated: { label: '已注销', cls: 'muted', tip: '该账号已注销/停用或不存在' },
+    blocked: { label: '被拉黑', cls: 'blocked', tip: '对方拉黑了你，系统自动解除双方关注' },
+    disconnected: {
+      label: '双向已断开',
+      cls: '',
+      tip: '账号正常存在但双方已无关注关系（你在网页手动取关或对方软拉黑）',
+    },
+    unknown: { label: '暂无法判定', cls: 'muted', tip: '接口未返回明确状态，可稍后再核查' },
+  };
+
+  function renderMissingRow(u) {
+    const meta = MISSING_REASON_META[u.reason] || MISSING_REASON_META.pending;
+    const status = S.rowStatus[u.id];
+    const subParts = [
+      u.followers != null ? fmtNum(u.followers) + ' 粉' : null,
+      u.detectedAt ? '发现 ' + E.formatDateTime(u.detectedAt).slice(5) : null,
+      u.reasonDetail ? u.reasonDetail : null,
+    ].filter(Boolean);
+
+    const handleHref = u.screen_name ? '/' + u.screen_name : '/i/user/' + u.id;
+    const handleText = u.screen_name ? '@' + u.screen_name : 'ID: ' + u.id;
+
+    return h(
+      'div',
+      { class: 'xmr-row' },
+      h('img', {
+        class: 'xmr-av',
+        src: u.avatar || '',
+        loading: 'lazy',
+        decoding: 'async',
+        alt: '',
+      }),
+      h(
+        'div',
+        { class: 'xmr-info' },
+        h(
+          'div',
+          { class: 'xmr-name' },
+          h('span', { class: 'xmr-nm' }, u.name || u.screen_name || 'ID:' + u.id),
+          u.blue
+            ? h(
+                'span',
+                {
+                  class: 'xmr-badge' + (u.verifiedType === 'Business' ? ' gold' : ''),
+                  title: '已认证',
+                },
+                '✓'
+              )
+            : null,
+          h('span', { class: 'xmr-tag ' + meta.cls, title: meta.tip }, meta.label)
+        ),
+        h(
+          'a',
+          { class: 'xmr-handle', href: handleHref, target: '_blank', rel: 'noopener' },
+          handleText
+        ),
+        h(
+          'div',
+          { class: 'xmr-meta' },
+          h('span', null, subParts.join(' · ') || '点击右侧按钮核查状态'),
+          status
+            ? h('span', { class: 'xmr-rs' + (status.err ? ' err' : '') }, ' · ' + status.text)
+            : null
+        )
+      ),
+      h(
+        'div',
+        { class: 'xmr-acts' },
+        h(
+          'button',
+          {
+            class: 'xmr-btn sm pri',
+            type: 'button',
+            disabled: S.probing,
+            onclick: () => probeSingleMissing(u),
+          },
+          u.reason === 'pending' ? '核查' : '重查'
+        ),
+        h(
+          'button',
+          {
+            class: 'xmr-btn sm',
+            type: 'button',
+            title: '从列表移除并清除该条失联提醒',
+            onclick: () => dismissMissing(u),
+          },
+          '知道了'
+        )
+      )
+    );
+  }
+
+  function renderRenamedRow(r) {
+    const stillMutual = r.followedBy === true;
+    const subParts = [
+      r.followers != null ? fmtNum(r.followers) + ' 粉' : null,
+      r.detectedAt ? '发现 ' + E.formatDateTime(r.detectedAt).slice(5) : null,
+    ].filter(Boolean);
+
+    return h(
+      'div',
+      { class: 'xmr-row' },
+      h('img', {
+        class: 'xmr-av',
+        src: r.avatar || '',
+        loading: 'lazy',
+        decoding: 'async',
+        alt: '',
+      }),
+      h(
+        'div',
+        { class: 'xmr-info' },
+        h(
+          'div',
+          { class: 'xmr-name' },
+          h('span', { class: 'xmr-nm' }, r.newName || r.oldName || r.newScreenName),
+          r.blue ? h('span', { class: 'xmr-badge', title: '已认证' }, '✓') : null,
+          h(
+            'span',
+            { class: 'xmr-tag ' + (stillMutual ? 'ok' : 'warn') },
+            stillMutual ? '仍在互关' : '已未回关'
+          )
+        ),
+        h(
+          'div',
+          { class: 'xmr-rename-diff' },
+          h('span', { class: 'xmr-rename-old' }, '@' + (r.oldScreenName || '')),
+          h('span', { class: 'xmr-rename-arrow' }, '→'),
+          h(
+            'a',
+            {
+              class: 'xmr-handle',
+              href: '/' + (r.newScreenName || ''),
+              target: '_blank',
+              rel: 'noopener',
+            },
+            '@' + (r.newScreenName || '')
+          )
+        ),
+        h('div', { class: 'xmr-meta' }, subParts.join(' · '))
+      ),
+      h(
+        'div',
+        { class: 'xmr-acts' },
+        h(
+          'button',
+          {
+            class: 'xmr-btn sm',
+            type: 'button',
+            title: '已知晓改名，从提醒列表移除',
+            onclick: () => dismissRenamed(r),
+          },
+          '知道了'
+        )
+      )
+    );
+  }
+
   function renderUserRow(u) {
+    if (S.tab === 'unf' && S.kind === 'missing') return renderMissingRow(u);
+    if (S.tab === 'unf' && S.kind === 'renamed') return renderRenamedRow(u);
     const status = S.rowStatus[u.id];
     const metaParts = [
       u.followers != null ? fmtNum(u.followers) + ' 粉' : '粉丝未知',
@@ -1301,17 +1541,39 @@
     const unfNoWl = Object.values(st.unfollowers).filter((u) => !st.whitelist[u.id]);
     const realCount = unfNoWl.filter((u) => E.classifyAccountState(u) === 'real').length;
     const oddCount = unfNoWl.length - realCount;
+    const missingList = Object.values(st.missingMutuals || {});
+    const missingCount = missingList.length;
+    const renamedCount = (st.renamedAccounts || []).length;
 
     R.cUnf.textContent = String(realCount);
     R.cReal.textContent = String(realCount);
     R.cOdd.textContent = String(oddCount);
+    R.cMissing.textContent = String(missingCount);
+    R.cRenamed.textContent = String(renamedCount);
     R.cNfb.textContent = String(st.nonFollowback.filter((u) => !st.whitelist[u.id]).length);
     R.cMut.textContent = String(st.mutualList.filter((u) => !st.whitelist[u.id]).length);
     R.cWl.textContent = String(Object.keys(st.whitelist).length);
 
     const isSettings = S.tab === 'set';
+    const isSpecialUnf = S.tab === 'unf' && (S.kind === 'missing' || S.kind === 'renamed');
     R.kinds.hidden = S.tab !== 'unf';
+    R.kindReal.classList.toggle('on', S.kind === 'real');
+    R.kindOdd.classList.toggle('on', S.kind === 'odd');
+    R.kindMissing.classList.toggle('on', S.kind === 'missing');
+    R.kindRenamed.classList.toggle('on', S.kind === 'renamed');
+    R.missingBar.hidden = !(S.tab === 'unf' && S.kind === 'missing' && missingCount > 0);
+    if (!R.missingBar.hidden) {
+      const pendingCount = missingList.filter((m) => m.reason === 'pending' || m.reason === 'unknown').length;
+      R.missingNote.textContent = S.probing
+        ? '正在逐个核查失联原因…'
+        : pendingCount > 0
+        ? `有 ${pendingCount} 个账号待核查（按数字 ID 查询，安全低频）`
+        : `共 ${missingCount} 个失联记录已全部核查`;
+      R.probeAllBtn.textContent = S.probing ? '停止核查' : pendingCount > 0 ? '一键核查失联原因' : '全部重新核查';
+    }
+
     R.filtersWrap.hidden = isSettings;
+    R.selectsRow.hidden = isSpecialUnf;
     R.list.hidden = isSettings;
     R.foot.hidden = isSettings;
     R.settingsView.hidden = !isSettings;
@@ -1325,7 +1587,15 @@
     let hint = '';
     if (S.tab === 'unf') {
       if (!st.lastScanAt) {
-        hint = '首次使用请先点击「开始扫描」建立互关基线；以后再次扫描即可精准揪出新取关的账号。';
+        hint = '首次使用请先点击「开始扫描」建立互关基线；以后再次扫描即可精准揪出新取关、失联或改名的账号。';
+      } else if (S.kind === 'missing') {
+        hint = missingCount
+          ? '曾互关但从你关注列表消失的账号：可能是被封禁、注销、拉黑或你在网页手动取关。点击「核查」即可按数字 ID 区分。'
+          : '暂无失联消失的互关账号。';
+      } else if (S.kind === 'renamed') {
+        hint = renamedCount
+          ? '这些好友只是修改了 @用户名，并未取关或消失，不用担心误清。'
+          : '暂未检测到互关好友改名记录。';
       } else if (!unfNoWl.length) {
         hint = `当前互关基线 ${Object.keys(st.mutual).length} 人，暂未发现主动取关你的账号。`;
       } else if (S.kind === 'odd') {
@@ -1389,9 +1659,92 @@
   }
 
   function updateFoot() {
-    R.selN.textContent = S.sel.size ? `已选 ${S.sel.size}` : '';
-    R.bulkBtn.hidden = S.tab === 'wl';
-    R.pickSuggestBtn.hidden = S.tab === 'wl';
+    const hideBatch =
+      S.tab === 'wl' || (S.tab === 'unf' && (S.kind === 'missing' || S.kind === 'renamed'));
+    R.selN.textContent = !hideBatch && S.sel.size ? `已选 ${S.sel.size}` : '';
+    R.foot.querySelector('.xmr-foot-left').hidden = hideBatch;
+    R.bulkBtn.hidden = hideBatch;
+    R.pickSuggestBtn.hidden = hideBatch;
+  }
+
+  // ---------- 失联核查 & 改名处理 ----------
+  async function probeSingleMissing(u) {
+    if (S.probing) return;
+    S.rowStatus[u.id] = { text: '核查中…' };
+    render();
+    const res = await callPage('probeUserById', { id: u.id });
+    if (res && res.rateLimited) {
+      S.rowStatus[u.id] = { text: res.error, err: true };
+      setProg('核查触发 X 限流 (429)，请稍后再试', true);
+      render();
+      return;
+    }
+    S.st = E.applyMissingProbeResult(S.st, u.id, res, Date.now());
+    delete S.rowStatus[u.id];
+    await saveState();
+    setProg(`@${u.screen_name || u.id} 核查完成`);
+    render();
+  }
+
+  async function probeAllMissing() {
+    if (S.probing) {
+      S.stopProbe = true;
+      R.probeAllBtn.textContent = '正在停止…';
+      return;
+    }
+    const all = Object.values(S.st.missingMutuals || {});
+    const pending = all.filter((m) => m.reason === 'pending' || m.reason === 'unknown');
+    const targets = pending.length ? pending : all;
+    if (!targets.length) return;
+
+    S.probing = true;
+    S.stopProbe = false;
+    render();
+
+    let done = 0;
+    for (let i = 0; i < targets.length && !S.stopProbe; i++) {
+      const u = targets[i];
+      S.rowStatus[u.id] = { text: '核查中…' };
+      setProg(`核查失联原因 ${i + 1}/${targets.length}…`);
+      render();
+
+      const res = await callPage('probeUserById', { id: u.id });
+      if (res && res.rateLimited) {
+        S.rowStatus[u.id] = { text: res.error, err: true };
+        setProg(`核查第 ${i + 1} 个时触发 X 限流 (429)，已自动停止`, true);
+        break;
+      }
+      S.st = E.applyMissingProbeResult(S.st, u.id, res, Date.now());
+      delete S.rowStatus[u.id];
+      done++;
+      await saveState();
+      render();
+
+      if (i < targets.length - 1 && !S.stopProbe) {
+        await sleep(1200);
+      }
+    }
+
+    S.probing = false;
+    if (!S.progressErr) {
+      setProg(`失联核查完成：共核查 ${done} 个账号${S.stopProbe ? '（已手动停止）' : ''}`);
+    }
+    render();
+  }
+
+  async function dismissMissing(u) {
+    S.st = E.dismissMissingMutual(S.st, u.id);
+    delete S.rowStatus[u.id];
+    await saveState();
+    setProg(`已移出 @${u.screen_name || u.id} 的失联记录`);
+    render();
+  }
+
+  async function dismissRenamed(r) {
+    S.st = E.dismissRenamedAccount(S.st, r.id);
+    await saveState();
+    setProg(`已确认 @${r.newScreenName || r.oldScreenName} 改名记录`);
+    render();
   }
 
   // ---------- 仿 X 悬停信息名片 ----------
@@ -1760,15 +2113,29 @@
     let summary = partial
       ? `已停止：保存 ${users.length} 个关注`
       : `扫描完成：共 ${users.length} 关注（互关 ${delta.mutualCount}，未回关 ${delta.nonFollowbackCount}）`;
-    if (!delta.isBaseline) summary += `，新取关 ${delta.newUnfollowers}`;
+    if (!delta.isBaseline) {
+      summary += `，新取关 ${delta.newUnfollowers}`;
+      if (delta.newMissing) summary += `，失联 ${delta.newMissing}`;
+      if (delta.renamedCount) summary += `，改名 ${delta.renamedCount}`;
+    }
     summary += ` · ${fmtDur(elapsed)} · ${modeLabel}`;
     if (!partial && !res.endReached) {
       summary += ' ⚠ 列表可能未拉取完整，如数量差异较大请重扫';
     }
     setProg(summary);
 
-    if (delta.newUnfollowers > 0) setTab('unf');
-    else render();
+    if (delta.newUnfollowers > 0) {
+      S.kind = 'real';
+      setTab('unf');
+    } else if (delta.newMissing > 0) {
+      S.kind = 'missing';
+      setTab('unf');
+    } else if (delta.renamedCount > 0) {
+      S.kind = 'renamed';
+      setTab('unf');
+    } else {
+      render();
+    }
   }
 
   // ---------- 取关与防风控熔断 ----------
@@ -1951,12 +2318,21 @@
       setProg('当前列表为空，无可导出数据');
       return;
     }
-    const csv = E.buildCsv(list, S.tab, location.origin);
-    const TAB_NAME = { unf: '取关了我', nfb: '未回关', mut: '互关列表', wl: '白名单' };
+    const effectiveTab =
+      S.tab === 'unf' && (S.kind === 'missing' || S.kind === 'renamed') ? S.kind : S.tab;
+    const csv = E.buildCsv(list, effectiveTab, location.origin);
+    const TAB_NAME = {
+      unf: '取关了我',
+      missing: '已失联',
+      renamed: '已改名',
+      nfb: '未回关',
+      mut: '互关列表',
+      wl: '白名单',
+    };
     const dateTag = E.localDateKey(Date.now());
     downloadBlob(
       new Blob([csv], { type: 'text/csv;charset=utf-8' }),
-      `x-mutual-radar-${TAB_NAME[S.tab] || S.tab}-${dateTag}.csv`
+      `x-mutual-radar-${TAB_NAME[effectiveTab] || effectiveTab}-${dateTag}.csv`
     );
     setProg(`已导出 ${list.length} 条记录到 CSV`);
   }

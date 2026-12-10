@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./README.md)
 
-> A **100% local-first, zero-dependency Chrome / Edge browser extension (Manifest V3)** for X (formerly Twitter). Detect accounts that **used to follow you back and later unfollowed**, separate **real unfollowers** from **restricted/cleared accounts**, and manage cleanups safely with built-in rate-limit protection, whitelisting, multi-dimensional filters, and JSON baseline backups.
+> A **100% local-first, zero-dependency Chrome / Edge browser extension (Manifest V3)** for X (formerly Twitter). Detect accounts that **used to follow you back and later unfollowed**, precisely classify **real unfollowers**, **restricted/cleared accounts**, **suspended / deactivated / blocked / disconnected** missing mutuals, and **username renames** (`@old → @new`), and manage cleanups safely with built-in rate-limit protection, whitelisting, multi-dimensional filters, and JSON baseline backups.
 
 > [!WARNING]
 > **Unofficial tool — use responsibly.** Aggressive bulk unfollowing violates X's rules on *follow churn* and can trigger temporary locks or rate limits. Always keep safe random delays and daily caps enabled.
@@ -11,8 +11,8 @@
 
 ## Key Enhancements
 
-- **Baseline Diff Engine**: Builds a local mutual-follow baseline on your first scan and tracks newly unfollowed, newly mutual, and re-followed accounts on subsequent scans.
-- **Real vs. Anomaly Separation**: Automatically flags accounts with X restrictions (`fake_account`, `timeout`, etc.) or zero following counts (`followingCount === 0`) so you don't accidentally unfollow affected friends.
+- **Baseline Diff & Rename Tracking**: Builds a local mutual-follow baseline with profile snapshots (`@handle`, display name, avatar) and automatically catches username changes (`@old → @new`) without extra requests.
+- **Real vs. Anomaly vs. Missing Attribution**: Separates **Real Unfollowers** from **Restricted/Zero-Following** accounts, and probes missing mutuals by numeric ID (`UserByRestId`) to distinguish **Suspended**, **Deactivated**, **Blocked You**, and **Disconnected**.
 - **Anti-Rate-Limit Safety Center** (in-panel settings, no code edits required):
   - Configurable randomized delay (`5–12s` by default)
   - Daily unfollow quota tracker & hard stop (`50/day` by default)

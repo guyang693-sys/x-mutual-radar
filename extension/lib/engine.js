@@ -13,6 +13,7 @@
 
   const COUNT_TTL_MS = 7 * 24 * 3600 * 1000;
   const MAX_ACTION_LOG = 300;
+  const MAX_RENAMED_LOG = 200;
   const RESTRICTED_INTERSTITIALS = new Set([
     'fake_account',
     'timeout',
@@ -49,11 +50,27 @@
     };
   }
 
+  function buildMutualProfile(u, updatedAt) {
+    return {
+      id: String(u.id),
+      screen_name: u.screen_name || '',
+      name: u.name || u.screen_name || '',
+      avatar: u.avatar || '',
+      blue: !!u.blue,
+      verifiedType: u.verifiedType || '',
+      followers: u.followers != null ? u.followers : null,
+      updatedAt: Number(updatedAt) || 0,
+    };
+  }
+
   function createEmptyState() {
     return {
-      version: 2,
+      version: 3,
       mutual: {},
+      mutualProfiles: {},
       unfollowers: {},
+      missingMutuals: {},
+      renamedAccounts: [],
       whitelist: {},
       nonFollowback: [],
       mutualList: [],
@@ -72,12 +89,23 @@
     const base = createEmptyState();
     if (!raw || typeof raw !== 'object') return base;
     const st = {
-      version: 2,
+      version: 3,
       mutual: raw.mutual && typeof raw.mutual === 'object' && !Array.isArray(raw.mutual) ? { ...raw.mutual } : {},
+      mutualProfiles:
+        raw.mutualProfiles && typeof raw.mutualProfiles === 'object' && !Array.isArray(raw.mutualProfiles)
+          ? { ...raw.mutualProfiles }
+          : {},
       unfollowers:
         raw.unfollowers && typeof raw.unfollowers === 'object' && !Array.isArray(raw.unfollowers)
           ? { ...raw.unfollowers }
           : {},
+      missingMutuals:
+        raw.missingMutuals && typeof raw.missingMutuals === 'object' && !Array.isArray(raw.missingMutuals)
+          ? { ...raw.missingMutuals }
+          : {},
+      renamedAccounts: Array.isArray(raw.renamedAccounts)
+        ? raw.renamedAccounts.slice(0, MAX_RENAMED_LOG)
+        : [],
       whitelist:
         raw.whitelist && typeof raw.whitelist === 'object' && !Array.isArray(raw.whitelist)
           ? { ...raw.whitelist }
@@ -99,6 +127,15 @@
       unknown: Math.max(0, Number(raw.unknown) || 0),
       settings: normalizeSettings(raw.settings),
     };
+
+    // 从 v2 升级兼容：若无 mutualProfiles，自动从现有 mutualList 回填快照
+    if (Object.keys(st.mutualProfiles).length === 0 && st.mutualList.length > 0) {
+      for (const u of st.mutualList) {
+        if (u && u.id) {
+          st.mutualProfiles[u.id] = buildMutualProfile(u, st.mutual[u.id] || st.lastScanAt || 0);
+        }
+      }
+    }
     return st;
   }
 
@@ -186,13 +223,69 @@
     let newUnfollowers = 0;
     let refollowed = 0;
     let newMutuals = 0;
+    let newMissing = 0;
+    let renamedCount = 0;
 
-    // 2. 曾经互关，现在仍在我的关注里但已不关注我 => 新取关
+    // 2. 检查历史互关基线：仍存在（可能改名/取关）或已失联
     for (const id of Object.keys(st.mutual)) {
       const u = curMap.get(id);
-      if (u && u.followedBy === false && !st.unfollowers[id]) {
-        st.unfollowers[id] = { ...u, detectedAt: now };
-        newUnfollowers++;
+      if (u) {
+        if (st.missingMutuals[id]) {
+          delete st.missingMutuals[id];
+        }
+        const prevProf = st.mutualProfiles[id];
+        if (
+          prevProf &&
+          prevProf.screen_name &&
+          u.screen_name &&
+          prevProf.screen_name.toLowerCase() !== u.screen_name.toLowerCase()
+        ) {
+          const latestRenamed = st.renamedAccounts.find((r) => r.id === id);
+          if (
+            !latestRenamed ||
+            String(latestRenamed.newScreenName || '').toLowerCase() !== u.screen_name.toLowerCase()
+          ) {
+            st.renamedAccounts = [
+              {
+                id,
+                oldScreenName: prevProf.screen_name,
+                newScreenName: u.screen_name,
+                oldName: prevProf.name || prevProf.screen_name,
+                newName: u.name || u.screen_name,
+                avatar: u.avatar || prevProf.avatar || '',
+                blue: !!u.blue,
+                followers: u.followers != null ? u.followers : prevProf.followers,
+                detectedAt: now,
+                followedBy: u.followedBy,
+              },
+              ...st.renamedAccounts,
+            ].slice(0, MAX_RENAMED_LOG);
+            renamedCount++;
+          }
+        }
+        if (u.followedBy === false && !st.unfollowers[id]) {
+          st.unfollowers[id] = { ...u, detectedAt: now };
+          newUnfollowers++;
+        }
+      } else if (endReached && !partial && !st.missingMutuals[id]) {
+        const snap = st.mutualProfiles[id] || {
+          id,
+          screen_name: '',
+          name: 'ID:' + id,
+          avatar: '',
+          blue: false,
+          verifiedType: '',
+          followers: null,
+        };
+        st.missingMutuals[id] = {
+          ...snap,
+          id,
+          detectedAt: now,
+          reason: 'pending',
+          checkedAt: 0,
+          reasonDetail: '',
+        };
+        newMissing++;
       }
     }
 
@@ -214,13 +307,16 @@
       }
     }
 
-    // 4. 更新历史互关基线
+    // 4. 更新历史互关基线与最新名片快照
     for (const u of normalizedUsers) {
       if (u.followedBy === true) {
         if (!st.mutual[u.id]) {
           st.mutual[u.id] = now;
           if (!isBaseline) newMutuals++;
         }
+        st.mutualProfiles[u.id] = buildMutualProfile(u, now);
+      } else if (st.mutual[u.id]) {
+        st.mutualProfiles[u.id] = buildMutualProfile(u, now);
       }
     }
 
@@ -251,6 +347,8 @@
       newMutuals,
       newUnfollowers,
       refollowed,
+      newMissing,
+      renamedCount,
       partial,
     };
     st.lastDelta = delta;
@@ -300,6 +398,51 @@
     return st;
   }
 
+  function classifyProbeResult(probe) {
+    if (!probe || !probe.ok) return 'unknown';
+    if (probe.status === 'suspended') return 'suspended';
+    if (probe.status === 'deactivated') return 'deactivated';
+    if (probe.blockedBy === true) return 'blocked';
+    if (probe.status === 'active' && !probe.following && !probe.followedBy) return 'disconnected';
+    return 'unknown';
+  }
+
+  function applyMissingProbeResult(state, userId, probe, now) {
+    const st = normalizeState(state);
+    const id = String(userId);
+    const item = st.missingMutuals[id];
+    if (!item) return st;
+
+    const ts = typeof now === 'number' ? now : Date.now();
+    const reason = classifyProbeResult(probe);
+    st.missingMutuals[id] = {
+      ...item,
+      screen_name: (probe && probe.screen_name) || item.screen_name || '',
+      name: (probe && probe.name) || item.name || '',
+      avatar: (probe && probe.avatar) || item.avatar || '',
+      reason,
+      checkedAt: ts,
+      reasonDetail: (probe && (probe.detail || probe.error)) || item.reasonDetail || '',
+    };
+    return st;
+  }
+
+  function dismissMissingMutual(state, userId) {
+    const st = normalizeState(state);
+    const id = String(userId);
+    delete st.missingMutuals[id];
+    delete st.mutual[id];
+    delete st.mutualProfiles[id];
+    return st;
+  }
+
+  function dismissRenamedAccount(state, userId) {
+    const st = normalizeState(state);
+    const id = String(userId);
+    st.renamedAccounts = st.renamedAccounts.filter((item) => item.id !== id);
+    return st;
+  }
+
   function recordUnfollow(state, user, now) {
     const st = normalizeState(state);
     const ts = typeof now === 'number' ? now : Date.now();
@@ -314,6 +457,8 @@
       const id = String(user.id);
       delete st.unfollowers[id];
       delete st.mutual[id];
+      delete st.mutualProfiles[id];
+      delete st.missingMutuals[id];
       st.nonFollowback = st.nonFollowback.filter((u) => u.id !== id);
       st.mutualList = st.mutualList.filter((u) => u.id !== id);
       st.lastCount = Math.max(0, st.lastCount - 1);
@@ -415,6 +560,48 @@
 
   function buildCsv(list, tab, origin) {
     const base = origin || 'https://x.com';
+    const items = Array.isArray(list) ? list : [];
+
+    if (tab === 'renamed') {
+      const header = ['名称', '原用户名', '现用户名', '主页链接', '粉丝数', '互关状态', '发现时间'];
+      const rows = [header].concat(
+        items.map((r) => [
+          r.newName || r.oldName || '',
+          '@' + (r.oldScreenName || ''),
+          '@' + (r.newScreenName || ''),
+          `${base}/${r.newScreenName || r.oldScreenName || ''}`,
+          r.followers == null ? '' : r.followers,
+          r.followedBy === true ? '仍在互关' : '已未回关',
+          r.detectedAt ? formatDateTime(r.detectedAt) : '',
+        ])
+      );
+      return '\uFEFF' + rows.map((r) => r.map(csvCell).join(',')).join('\n');
+    }
+
+    if (tab === 'missing') {
+      const REASON_LABEL = {
+        pending: '待核查',
+        suspended: '被封禁',
+        deactivated: '已注销',
+        blocked: '被拉黑',
+        disconnected: '双向已断开',
+        unknown: '未知原因',
+      };
+      const header = ['名称', '原用户名', '主页链接', '粉丝数', '失联原因', '详细说明', '发现时间'];
+      const rows = [header].concat(
+        items.map((u) => [
+          u.name || '',
+          u.screen_name ? '@' + u.screen_name : 'ID:' + u.id,
+          u.screen_name ? `${base}/${u.screen_name}` : '',
+          u.followers == null ? '' : u.followers,
+          REASON_LABEL[u.reason] || '待核查',
+          u.reasonDetail || '',
+          u.detectedAt ? formatDateTime(u.detectedAt) : '',
+        ])
+      );
+      return '\uFEFF' + rows.map((r) => r.map(csvCell).join(',')).join('\n');
+    }
+
     const STATE_LABEL = {
       real: '真的取关',
       restricted: '账号受限',
@@ -439,7 +626,7 @@
       '发现/加入时间',
     ];
     const rows = [header].concat(
-      (Array.isArray(list) ? list : []).map((u) => {
+      items.map((u) => {
         const status = tab === 'unf' ? STATE_LABEL[classifyAccountState(u)] : TAB_LABEL[tab] || '未知';
         const flags = formatFlagsText(u).join(' / ');
         const ts = u.detectedAt || u.addedAt || 0;
@@ -465,7 +652,7 @@
     const st = normalizeState(state);
     return {
       app: 'x-mutual-radar',
-      schemaVersion: 2,
+      schemaVersion: 3,
       exportedAt: new Date().toISOString(),
       meta: meta && typeof meta === 'object' ? { ...meta } : {},
       state: st,
@@ -479,7 +666,11 @@
     const rawState =
       parsedJson.app === 'x-mutual-radar' && parsedJson.state
         ? parsedJson.state
-        : parsedJson.mutual || parsedJson.whitelist || parsedJson.unfollowers
+        : parsedJson.mutual ||
+          parsedJson.mutualProfiles ||
+          parsedJson.missingMutuals ||
+          parsedJson.whitelist ||
+          parsedJson.unfollowers
         ? parsedJson
         : null;
     if (!rawState || typeof rawState !== 'object') {
@@ -490,12 +681,19 @@
       return incoming;
     }
 
-    // merge 模式：合并历史互关基线、取关记录、白名单与最新统计
+    // merge 模式：合并历史互关基线、快照、取关、失联、改名、白名单与最新统计
     const cur = normalizeState(currentState);
     const mergedMutual = { ...cur.mutual };
     for (const [id, ts] of Object.entries(incoming.mutual)) {
       if (!mergedMutual[id] || Number(ts) < Number(mergedMutual[id])) {
         mergedMutual[id] = ts;
+      }
+    }
+
+    const mergedProfiles = { ...incoming.mutualProfiles, ...cur.mutualProfiles };
+    for (const [id, prof] of Object.entries(incoming.mutualProfiles)) {
+      if (cur.mutualProfiles[id] && (prof.updatedAt || 0) > (cur.mutualProfiles[id].updatedAt || 0)) {
+        mergedProfiles[id] = prof;
       }
     }
 
@@ -514,6 +712,30 @@
       }
     }
 
+    const mergedMissing = { ...cur.missingMutuals };
+    for (const [id, m] of Object.entries(incoming.missingMutuals)) {
+      if (!mergedMissing[id]) {
+        mergedMissing[id] = m;
+      } else if ((m.checkedAt || 0) > (mergedMissing[id].checkedAt || 0)) {
+        mergedMissing[id] = {
+          ...mergedMissing[id],
+          ...m,
+          detectedAt: Math.min(Number(m.detectedAt) || Infinity, Number(mergedMissing[id].detectedAt) || Infinity),
+        };
+      }
+    }
+
+    const seenRenames = new Set();
+    const mergedRenames = [...cur.renamedAccounts, ...incoming.renamedAccounts]
+      .sort((a, b) => (b.detectedAt || 0) - (a.detectedAt || 0))
+      .filter((r) => {
+        const key = `${r.id || ''}_${r.newScreenName || ''}_${r.detectedAt || 0}`;
+        if (seenRenames.has(key)) return false;
+        seenRenames.add(key);
+        return true;
+      })
+      .slice(0, MAX_RENAMED_LOG);
+
     const mergedWhitelist = { ...incoming.whitelist, ...cur.whitelist };
     const mergedCounts = { ...incoming.counts, ...cur.counts };
 
@@ -531,8 +753,12 @@
     const preferIncomingLists = incoming.lastScanAt > cur.lastScanAt;
     return {
       ...cur,
+      version: 3,
       mutual: mergedMutual,
+      mutualProfiles: mergedProfiles,
       unfollowers: mergedUnfollowers,
+      missingMutuals: mergedMissing,
+      renamedAccounts: mergedRenames,
       whitelist: mergedWhitelist,
       counts: mergedCounts,
       nonFollowback: preferIncomingLists ? incoming.nonFollowback : cur.nonFollowback,
@@ -550,14 +776,19 @@
     DEFAULT_SETTINGS,
     COUNT_TTL_MS,
     MAX_ACTION_LOG,
+    MAX_RENAMED_LOG,
     createEmptyState,
     normalizeState,
     normalizeSettings,
     localDateKey,
     classifyAccountState,
+    classifyProbeResult,
     extractAccountFlags,
     formatFlagsText,
     reconcileScan,
+    applyMissingProbeResult,
+    dismissMissingMutual,
+    dismissRenamedAccount,
     getDailyQuota,
     addToWhitelist,
     removeFromWhitelist,
