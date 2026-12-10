@@ -100,9 +100,74 @@
     return mm ? mm[1] : null;
   }
 
+  const RESERVED_PATHS = new Set([
+    'home',
+    'explore',
+    'notifications',
+    'messages',
+    'bookmarks',
+    'lists',
+    'settings',
+    'search',
+    'compose',
+    'i',
+  ]);
+
+  function extractHandleFromHref(href) {
+    if (!href) return '';
+    const m = href.match(/^\/([A-Za-z0-9_]{1,20})\/?$/);
+    if (!m) return '';
+    return RESERVED_PATHS.has(m[1].toLowerCase()) ? '' : m[1];
+  }
+
   function getMyHandle() {
-    const a = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
-    return a ? a.getAttribute('href').replace(/^\//, '') : '';
+    if (S.myHandle) return S.myHandle;
+
+    const profileLink = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
+    const fromProfile = extractHandleFromHref(profileLink && profileLink.getAttribute('href'));
+    if (fromProfile) {
+      S.myHandle = fromProfile;
+      return fromProfile;
+    }
+
+    const switcher = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+    if (switcher && switcher.textContent) {
+      const m = switcher.textContent.match(/@([A-Za-z0-9_]{1,20})/);
+      if (m && m[1]) {
+        S.myHandle = m[1];
+        return m[1];
+      }
+    }
+
+    const navLinks = document.querySelectorAll('header nav a[role="link"]');
+    for (const link of navLinks) {
+      const label = link.getAttribute('aria-label') || '';
+      if (/profile|个人资料/i.test(label)) {
+        const hdl = extractHandleFromHref(link.getAttribute('href'));
+        if (hdl) {
+          S.myHandle = hdl;
+          return hdl;
+        }
+      }
+    }
+
+    return '';
+  }
+
+  async function resolveMyHandle() {
+    const localHandle = getMyHandle();
+    if (localHandle) return localHandle;
+    if (!viewerId) return '';
+    try {
+      const res = await callPage('viewerInfo', { viewerId });
+      if (res && res.ok && res.screen_name) {
+        S.myHandle = res.screen_name;
+      }
+      if (res && typeof res.followingCount === 'number' && res.followingCount > 0) {
+        S.myFollowingCount = res.followingCount;
+      }
+    } catch {}
+    return S.myHandle || '';
   }
 
   function readFollowingCountFromDom(handle) {
@@ -153,6 +218,8 @@
   // ---------- 运行时状态 ----------
   const S = {
     st: null,
+    myHandle: '',
+    myFollowingCount: 0,
     tab: 'unf', // 'unf' | 'nfb' | 'mut' | 'wl' | 'set'
     kind: 'real', // 'real' | 'odd'
     blueFilter: 'all', // 'all' | 'blue' | 'nonblue'
@@ -1447,20 +1514,23 @@
 
   async function startScan() {
     if (S.scanning || S.bulk) return;
-    const handle = getMyHandle();
-    if (!handle) {
-      setProg('未识别到当前账号，请刷新页面或确认已登录', true);
+    if (!viewerId) viewerId = getViewerId();
+    if (!viewerId) {
+      setProg('未检测到 X 登录状态（缺少 twid），请先登录 x.com 后刷新页面', true);
       return;
     }
-    const targetPath = '/' + handle + '/following';
-    const onFollowingPage = location.pathname.toLowerCase() === targetPath.toLowerCase();
+
+    let handle = getMyHandle();
+    const onFollowingPage = handle
+      ? location.pathname.toLowerCase() === ('/' + handle + '/following').toLowerCase()
+      : /^\/[^/]+\/following\/?$/i.test(location.pathname);
     const token = ++SC.token;
     const domTotal = readFollowingCountFromDom(handle);
 
     Object.assign(SC, {
       t0: Date.now(),
       count: 0,
-      total: domTotal || S.st.lastCount || 0,
+      total: domTotal || S.myFollowingCount || S.st.lastCount || 0,
       note: '',
     });
 
@@ -1477,11 +1547,19 @@
     setScanningUI(false);
 
     if (res.needScroll) {
-      sessionStorage.setItem('xmr_autoscan', '1');
-      setProg('高速模式不可用，正在跳转关注页改用滚动采集…');
-      setTimeout(() => {
-        location.href = targetPath;
-      }, 700);
+      if (!handle) handle = await resolveMyHandle();
+      if (handle) {
+        sessionStorage.setItem('xmr_autoscan', '1');
+        setProg('高速模式不可用，正在跳转关注页改用滚动采集…');
+        setTimeout(() => {
+          location.href = '/' + handle + '/following';
+        }, 700);
+      } else {
+        setProg(
+          `高速模式暂不可用（${res.fastErr || '接口受限'}），请手动打开你的「正在关注」页面后再点一次扫描`,
+          true
+        );
+      }
       return;
     }
 
@@ -1772,6 +1850,7 @@
           });
           updateBadge();
         }
+        if (!S.myHandle) resolveMyHandle().then(() => render());
         if (openPanel) togglePanel(true);
       } else {
         if (S.scanning) stopScan();

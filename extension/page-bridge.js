@@ -680,6 +680,53 @@
     }
   }
 
+  // ---------- 读取当前登录账号信息 ----------
+  async function getViewerInfo(viewerId) {
+    let screenName = '';
+    let followingCount = 0;
+
+    try {
+      const state = window.__INITIAL_STATE__;
+      if (state && typeof state === 'object') {
+        const usersMap =
+          state.entities && state.entities.users && state.entities.users.entities;
+        const uById = viewerId && usersMap ? usersMap[viewerId] : null;
+        const sessUser = state.session && state.session.user;
+        const candidate = uById || sessUser || null;
+        if (candidate && typeof candidate === 'object') {
+          if (candidate.screen_name) screenName = String(candidate.screen_name);
+          if (typeof candidate.friends_count === 'number') {
+            followingCount = candidate.friends_count;
+          }
+        }
+      }
+    } catch {}
+
+    if (!screenName) {
+      try {
+        const res = await origFetch(
+          location.origin + '/i/api/1.1/account/settings.json',
+          {
+            credentials: 'include',
+            headers: buildApiHeaders(),
+          }
+        );
+        if (res.ok) {
+          const json = await res.json();
+          if (json && json.screen_name) {
+            screenName = String(json.screen_name);
+          }
+        }
+      } catch {}
+    }
+
+    return {
+      ok: !!screenName,
+      screen_name: screenName,
+      followingCount: typeof followingCount === 'number' ? followingCount : 0,
+    };
+  }
+
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data || event.data.source !== SRC_IN) return;
     const msg = event.data;
@@ -698,6 +745,10 @@
     } else if (msg.type === 'knownFollowers') {
       fetchKnownFollowers(String(msg.id)).then((res) =>
         post('knownFollowersResult', { reqId: msg.reqId, ...res })
+      );
+    } else if (msg.type === 'viewerInfo') {
+      getViewerInfo(String(msg.viewerId || '')).then((res) =>
+        post('viewerInfoResult', { reqId: msg.reqId, ...res })
       );
     }
   });
