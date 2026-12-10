@@ -1,0 +1,911 @@
+/* 互关雷达 for X - 面板与悬浮雷达样式（自适应浅色 / 暗蓝 / 纯黑主题） */
+#xmr-root {
+  --xmr-bg: #ffffff;
+  --xmr-bg-soft: #f7f9f9;
+  --xmr-fg: #0f1419;
+  --xmr-muted: #536471;
+  --xmr-border: #eff3f4;
+  --xmr-hover: #f7f9f9;
+  --xmr-pri: #1d9bf0;
+  --xmr-pri-hover: #1a8cd8;
+  --xmr-danger: #f4212e;
+  --xmr-warn: #d97706;
+  --xmr-ok: #00ba7c;
+  --xmr-shadow: 0 12px 36px rgba(15, 20, 25, 0.18);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  color: var(--xmr-fg);
+}
+
+#xmr-root.xmr-dark {
+  --xmr-bg: #15202b;
+  --xmr-bg-soft: #1e2732;
+  --xmr-fg: #f7f9f9;
+  --xmr-muted: #8b98a5;
+  --xmr-border: #38444d;
+  --xmr-hover: #1e2732;
+  --xmr-shadow: 0 14px 40px rgba(0, 0, 0, 0.45);
+}
+
+#xmr-root.xmr-dark.xmr-lightsout {
+  --xmr-bg: #000000;
+  --xmr-bg-soft: #16181c;
+  --xmr-fg: #e7e9ea;
+  --xmr-muted: #71767b;
+  --xmr-border: #2f3336;
+  --xmr-hover: #16181c;
+}
+
+#xmr-root [hidden] {
+  display: none !important;
+}
+
+/* ---------- 右下角悬浮雷达按钮 ---------- */
+.xmr-dock {
+  position: fixed;
+  right: 18px;
+  z-index: 2147483000;
+  width: 56px;
+  height: 56px;
+  user-select: none;
+}
+
+.xmr-fab {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  border: 1px solid var(--xmr-border);
+  background: var(--xmr-bg);
+  color: var(--xmr-fg);
+  box-shadow: var(--xmr-shadow);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  transition: transform 0.18s ease, background 0.18s ease;
+}
+
+.xmr-fab:hover {
+  transform: scale(1.05);
+}
+
+.xmr-dock.open .xmr-fab {
+  background: var(--xmr-pri);
+  color: #fff;
+  border-color: var(--xmr-pri);
+}
+
+.xmr-ico {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.xmr-ring {
+  position: absolute;
+  inset: 0;
+  width: 56px;
+  height: 56px;
+  transform: rotate(-90deg);
+  pointer-events: none;
+  opacity: 0;
+}
+
+.xmr-dock.busy .xmr-ring {
+  opacity: 1;
+}
+
+.xmr-dock.busy .xmr-ico {
+  opacity: 0;
+}
+
+.xmr-ring-bg {
+  fill: none;
+  stroke: var(--xmr-border);
+  stroke-width: 3;
+}
+
+.xmr-ring-fg {
+  fill: none;
+  stroke: var(--xmr-pri);
+  stroke-width: 3;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.25s linear;
+}
+
+.xmr-dock.indet .xmr-ring {
+  animation: xmr-spin 1.1s linear infinite;
+}
+
+@keyframes xmr-spin {
+  to {
+    transform: rotate(270deg);
+  }
+}
+
+.xmr-fab-pct {
+  position: absolute;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--xmr-pri);
+  pointer-events: none;
+}
+
+.xmr-dock.open .xmr-fab-pct {
+  color: #fff;
+}
+
+.xmr-fab-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--xmr-danger);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+}
+
+.xmr-fab-tip {
+  position: absolute;
+  right: 64px;
+  top: 50%;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  background: var(--xmr-bg);
+  color: var(--xmr-fg);
+  border: 1px solid var(--xmr-border);
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 12px;
+  box-shadow: var(--xmr-shadow);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+
+.xmr-dock:hover .xmr-fab-tip {
+  opacity: 1;
+}
+
+/* ---------- 主侧边面板 ---------- */
+.xmr-panel {
+  position: fixed;
+  right: 84px;
+  z-index: 2147482999;
+  width: 440px;
+  max-width: calc(100vw - 100px);
+  height: min(680px, calc(100vh - 24px));
+  background: var(--xmr-bg);
+  color: var(--xmr-fg);
+  border: 1px solid var(--xmr-border);
+  border-radius: 16px;
+  box-shadow: var(--xmr-shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.xmr-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--xmr-border);
+}
+
+.xmr-title {
+  font-size: 15px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.xmr-ver {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--xmr-pri);
+  background: rgba(29, 155, 240, 0.12);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.xmr-sub {
+  font-size: 11px;
+  color: var(--xmr-muted);
+  margin-top: 2px;
+}
+
+.xmr-x {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: var(--xmr-muted);
+  font-size: 18px;
+  cursor: pointer;
+}
+
+.xmr-x:hover {
+  background: var(--xmr-hover);
+  color: var(--xmr-fg);
+}
+
+/* ---------- 仪表盘概览 ---------- */
+.xmr-stats {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  padding: 8px 14px;
+  background: var(--xmr-bg-soft);
+  border-bottom: 1px solid var(--xmr-border);
+}
+
+.xmr-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.xmr-stat .k {
+  font-size: 11px;
+  color: var(--xmr-muted);
+}
+
+.xmr-stat b {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.xmr-stat.warn b {
+  color: var(--xmr-warn);
+}
+
+.xmr-stat.danger b {
+  color: var(--xmr-danger);
+}
+
+/* ---------- 扫描控制与进度 ---------- */
+.xmr-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--xmr-border);
+}
+
+.xmr-prog {
+  font-size: 12px;
+  color: var(--xmr-muted);
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xmr-prog.err {
+  color: var(--xmr-danger);
+}
+
+.xmr-pwrap {
+  padding: 6px 14px 8px;
+  border-bottom: 1px solid var(--xmr-border);
+}
+
+.xmr-pbar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--xmr-border);
+  overflow: hidden;
+}
+
+.xmr-pfill {
+  height: 100%;
+  width: 0;
+  background: var(--xmr-pri);
+  transition: width 0.2s linear;
+}
+
+.xmr-pbar.indet .xmr-pfill {
+  width: 35%;
+  animation: xmr-indet 1.2s ease-in-out infinite;
+}
+
+@keyframes xmr-indet {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.xmr-ptext {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--xmr-muted);
+}
+
+.xmr-delta {
+  padding: 6px 14px;
+  font-size: 11px;
+  color: var(--xmr-pri);
+  background: rgba(29, 155, 240, 0.08);
+  border-bottom: 1px solid var(--xmr-border);
+}
+
+/* ---------- 标签页与筛选 ---------- */
+.xmr-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--xmr-border);
+  overflow-x: auto;
+}
+
+.xmr-tabs button {
+  flex: 1;
+  padding: 9px 6px;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--xmr-muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.xmr-tabs button.on {
+  color: var(--xmr-fg);
+  border-bottom-color: var(--xmr-pri);
+}
+
+.xmr-tabs b {
+  font-weight: 700;
+}
+
+.xmr-kinds {
+  display: flex;
+  gap: 6px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--xmr-border);
+}
+
+.xmr-kinds button {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--xmr-border);
+  background: transparent;
+  color: var(--xmr-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.xmr-kinds button.on {
+  background: var(--xmr-fg);
+  color: var(--xmr-bg);
+  border-color: var(--xmr-fg);
+}
+
+.xmr-filters {
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--xmr-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.xmr-q {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--xmr-border);
+  background: var(--xmr-bg-soft);
+  color: var(--xmr-fg);
+  font-size: 12px;
+  outline: none;
+}
+
+.xmr-q:focus {
+  border-color: var(--xmr-pri);
+}
+
+.xmr-selects {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.xmr-sel {
+  width: 100%;
+  padding: 4px 3px;
+  border-radius: 6px;
+  border: 1px solid var(--xmr-border);
+  background: var(--xmr-bg-soft);
+  color: var(--xmr-fg);
+  font-size: 11px;
+  outline: none;
+}
+
+.xmr-hint {
+  padding: 7px 14px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--xmr-muted);
+  background: var(--xmr-bg-soft);
+  border-bottom: 1px solid var(--xmr-border);
+}
+
+/* ---------- 列表行 ---------- */
+.xmr-list {
+  flex: 1;
+  overflow-y: auto;
+}
+
+.xmr-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--xmr-border);
+}
+
+.xmr-row:hover {
+  background: var(--xmr-hover);
+}
+
+.xmr-av {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: var(--xmr-border);
+}
+
+.xmr-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.xmr-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.xmr-nm {
+  font-weight: 700;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xmr-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--xmr-pri);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.xmr-badge.gold {
+  background: #e2a400;
+}
+
+.xmr-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(83, 100, 113, 0.14);
+  color: var(--xmr-muted);
+}
+
+.xmr-tag.warn {
+  background: rgba(217, 119, 6, 0.15);
+  color: var(--xmr-warn);
+}
+
+.xmr-tag.muted {
+  opacity: 0.85;
+}
+
+.xmr-handle {
+  display: inline-block;
+  font-size: 12px;
+  color: var(--xmr-muted);
+  text-decoration: none;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xmr-handle:hover {
+  text-decoration: underline;
+  color: var(--xmr-pri);
+}
+
+.xmr-meta {
+  font-size: 11px;
+  color: var(--xmr-muted);
+  margin-top: 2px;
+}
+
+.xmr-rs {
+  color: var(--xmr-pri);
+}
+
+.xmr-rs.err {
+  color: var(--xmr-danger);
+}
+
+.xmr-acts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.xmr-more {
+  width: 100%;
+  padding: 10px;
+  border: none;
+  background: transparent;
+  color: var(--xmr-pri);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.xmr-more:hover {
+  background: var(--xmr-hover);
+}
+
+.xmr-empty {
+  padding: 34px 16px;
+  text-align: center;
+  color: var(--xmr-muted);
+}
+
+/* ---------- 按钮 ---------- */
+.xmr-btn {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--xmr-border);
+  background: var(--xmr-bg);
+  color: var(--xmr-fg);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.xmr-btn:hover:not(:disabled) {
+  background: var(--xmr-hover);
+}
+
+.xmr-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.xmr-btn.sm {
+  padding: 3px 9px;
+  font-size: 11px;
+}
+
+.xmr-btn.pri {
+  background: var(--xmr-pri);
+  border-color: var(--xmr-pri);
+  color: #fff;
+}
+
+.xmr-btn.pri:hover:not(:disabled) {
+  background: var(--xmr-pri-hover);
+}
+
+.xmr-btn.danger {
+  color: var(--xmr-danger);
+  border-color: rgba(244, 33, 46, 0.35);
+}
+
+.xmr-btn.danger:hover:not(:disabled) {
+  background: rgba(244, 33, 46, 0.1);
+}
+
+/* ---------- 底部操作栏 ---------- */
+.xmr-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--xmr-border);
+  background: var(--xmr-bg);
+}
+
+.xmr-foot-left,
+.xmr-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.xmr-seln {
+  font-size: 11px;
+  color: var(--xmr-pri);
+  font-weight: 700;
+}
+
+/* ---------- 设置与日志视图 ---------- */
+.xmr-settings {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.xmr-card {
+  border: 1px solid var(--xmr-border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--xmr-bg-soft);
+}
+
+.xmr-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.xmr-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.xmr-card-head .xmr-card-title {
+  margin-bottom: 0;
+}
+
+.xmr-card-desc {
+  font-size: 11px;
+  color: var(--xmr-muted);
+  line-height: 1.45;
+  margin-bottom: 8px;
+}
+
+.xmr-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.xmr-form-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--xmr-muted);
+}
+
+.xmr-inp {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--xmr-border);
+  background: var(--xmr-bg);
+  color: var(--xmr-fg);
+  font-size: 12px;
+}
+
+.xmr-card-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.xmr-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.xmr-log-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--xmr-bg);
+  border: 1px solid var(--xmr-border);
+}
+
+.xmr-log-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.xmr-log-name {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xmr-log-side {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.xmr-log-time {
+  font-size: 11px;
+  color: var(--xmr-muted);
+}
+
+/* ---------- 悬停个人信息名片 ---------- */
+.xmr-hcard {
+  position: fixed;
+  z-index: 2147483001;
+  width: 300px;
+  background: var(--xmr-bg);
+  color: var(--xmr-fg);
+  border: 1px solid var(--xmr-border);
+  border-radius: 14px;
+  padding: 12px;
+  box-shadow: var(--xmr-shadow);
+}
+
+.xmr-hc-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.xmr-hc-av {
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--xmr-border);
+}
+
+.xmr-hc-btns {
+  display: flex;
+  gap: 4px;
+}
+
+.xmr-hc-name {
+  margin-top: 6px;
+  font-size: 14px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.xmr-hc-name a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.xmr-hc-handle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--xmr-muted);
+}
+
+.xmr-hc-handle a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.xmr-hc-fy {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--xmr-bg-soft);
+  border: 1px solid var(--xmr-border);
+}
+
+.xmr-hc-bio {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.xmr-hc-counts {
+  margin-top: 8px;
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--xmr-muted);
+}
+
+.xmr-hc-counts a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.xmr-hc-counts b {
+  color: var(--xmr-fg);
+}
+
+.xmr-hc-known {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--xmr-muted);
+}
+
+.xmr-hc-kav {
+  display: inline-flex;
+}
+
+.xmr-hc-kav img {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid var(--xmr-bg);
+  margin-left: -5px;
+}
+
+.xmr-hc-kav img:first-child {
+  margin-left: 0;
+}
+
+.xmr-hc-profile {
+  display: block;
+  margin-top: 8px;
+  text-align: center;
+  padding: 5px 0;
+  border-radius: 999px;
+  border: 1px solid var(--xmr-border);
+  color: var(--xmr-pri);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.xmr-hc-profile:hover {
+  background: var(--xmr-hover);
+}

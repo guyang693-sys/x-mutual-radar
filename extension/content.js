@@ -1,0 +1,1805 @@
+// 互关雷达 for X - 内容脚本主面板（运行在扩展隔离环境）
+(() => {
+  'use strict';
+
+  if (window.top !== window) return;
+
+  const E = globalThis.XMR_ENGINE;
+  if (!E) return;
+
+  const SRC_IN = 'xmr-content';
+  const SRC_OUT = 'xmr-page';
+  const ENABLE_KEY = 'xmr_enabled';
+  const DOCK_Y_KEY = 'xmr_dock_y';
+  const PAGE_SIZE = 100;
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // ---------- 兜底后台取关标签页逻辑 ----------
+  const autoUnfollowId = new URLSearchParams(location.search).get('xmr_unfollow');
+  if (autoUnfollowId) {
+    runAutoUnfollowTab(autoUnfollowId);
+    return;
+  }
+
+  async function waitForSelector(sel, ms) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const el = document.querySelector(sel);
+      if (el) return el;
+      await sleep(250);
+    }
+    return null;
+  }
+
+  async function runAutoUnfollowTab(id) {
+    const key = 'xmr_tab_' + String(id);
+    let result;
+    try {
+      const btn = await waitForSelector(`[data-testid="${id}-unfollow"]`, 15000);
+      if (!btn) {
+        result = document.querySelector(`[data-testid="${id}-follow"]`)
+          ? { ok: true, note: '原本未关注' }
+          : { ok: false, error: '页面上未找到取消关注按钮' };
+      } else {
+        btn.click();
+        const confirmBtn = await waitForSelector('[data-testid="confirmationSheetConfirm"]', 5000);
+        if (confirmBtn) confirmBtn.click();
+        const done = await waitForSelector(`[data-testid="${id}-follow"]`, 8000);
+        result = done ? { ok: true } : { ok: false, error: '点击取消关注后未生效' };
+      }
+    } catch (err) {
+      result = { ok: false, error: String(err) };
+    }
+    await chrome.storage.local.set({ [key]: result });
+  }
+
+  // ---------- 工具函数 ----------
+  function h(tag, attrs, ...children) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else if (k === 'value') el.value = v;
+      else if (k === 'checked') el.checked = !!v;
+      else if (k === 'disabled') el.disabled = !!v;
+      else el.setAttribute(k, v === true ? '' : String(v));
+    }
+    for (const c of children.flat()) {
+      if (c == null || c === false) continue;
+      el.append(c.nodeType ? c : document.createTextNode(String(c)));
+    }
+    return el;
+  }
+
+  function svg(tag, attrs, ...children) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      el.setAttribute(k, String(v));
+    }
+    for (const c of children) el.append(c);
+    return el;
+  }
+
+  const fmtNum = (n) => {
+    if (typeof n !== 'number') return '未知';
+    if (n >= 10000) return (n / 10000).toFixed(1) + '万';
+    return String(n);
+  };
+  const fmtFull = (n) => (typeof n === 'number' ? n.toLocaleString('en-US') : '—');
+  const fmtDur = (ms) => {
+    const s = Math.max(0, Math.round(ms / 1000));
+    return s >= 60 ? `${Math.floor(s / 60)}分${String(s % 60).padStart(2, '0')}秒` : `${s}秒`;
+  };
+
+  function getViewerId() {
+    const m = document.cookie.match(/(?:^|;\s*)twid=([^;]+)/);
+    if (!m) return null;
+    const mm = decodeURIComponent(m[1]).match(/u=(\d+)/);
+    return mm ? mm[1] : null;
+  }
+
+  function getMyHandle() {
+    const a = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
+    return a ? a.getAttribute('href').replace(/^\//, '') : '';
+  }
+
+  function readFollowingCountFromDom(handle) {
+    if (!handle) return 0;
+    const a = document.querySelector(`a[href="/${handle}/following" i]`);
+    const m = a && a.textContent.replace(/[,\s]/g, '').match(/^(\d+)/);
+    return m ? Number(m[1]) : 0;
+  }
+
+  // ---------- 页面桥接通信 ----------
+  const pendingCalls = new Map();
+  let callSeq = 0;
+
+  function callPage(type, payload) {
+    return new Promise((resolve) => {
+      const reqId = ++callSeq;
+      pendingCalls.set(reqId, resolve);
+      window.postMessage({ source: SRC_IN, type, reqId, ...(payload || {}) }, location.origin);
+    });
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window || !event.data || event.data.source !== SRC_OUT) return;
+    const msg = event.data;
+    if (msg.reqId && pendingCalls.has(msg.reqId)) {
+      const resolve = pendingCalls.get(msg.reqId);
+      pendingCalls.delete(msg.reqId);
+      resolve(msg);
+    } else if (msg.type === 'progress') {
+      onScanProgress(msg);
+    }
+  });
+
+  // ---------- 存储层 ----------
+  let viewerId = null;
+  const storageKey = () => 'xmr_' + viewerId;
+
+  async function loadState() {
+    const res = await chrome.storage.local.get(storageKey());
+    return E.normalizeState(res[storageKey()]);
+  }
+
+  async function saveState() {
+    if (!viewerId || !S.st) return;
+    await chrome.storage.local.set({ [storageKey()]: S.st });
+  }
+
+  // ---------- 运行时状态 ----------
+  const S = {
+    st: null,
+    tab: 'unf', // 'unf' | 'nfb' | 'mut' | 'wl' | 'set'
+    kind: 'real', // 'real' | 'odd'
+    blueFilter: 'all', // 'all' | 'blue' | 'nonblue'
+    followerRange: 'all',
+    flagFilter: 'all',
+    query: '',
+    sortBy: 'detected_desc',
+    sel: new Set(),
+    rowStatus: {},
+    limit: PAGE_SIZE,
+    shownList: [],
+    scanning: false,
+    bulk: false,
+    stopBulk: false,
+    progressMsg: '',
+    progressErr: false,
+  };
+
+  const R = {};
+  const ref = (name, el) => {
+    R[name] = el;
+    return el;
+  };
+
+  // ---------- 悬浮雷达球 ----------
+  const RING_R = 25;
+  const RING_C = 2 * Math.PI * RING_R;
+  const DOCK = { y: null };
+
+  function buildDock() {
+    const icon = svg(
+      'svg',
+      { class: 'xmr-ico', viewBox: '0 0 24 24', width: '22', height: '22', 'aria-hidden': 'true' },
+      svg('path', { d: 'M4 8h13m0 0-3.5-3.5M17 8l-3.5 3.5M20 16H7m0 0 3.5-3.5M7 16l3.5 3.5' })
+    );
+    R.ringFg = svg('circle', { class: 'xmr-ring-fg', cx: '28', cy: '28', r: String(RING_R) });
+    R.ringFg.style.strokeDasharray = RING_C;
+    R.ringFg.style.strokeDashoffset = RING_C;
+
+    const ring = svg(
+      'svg',
+      { class: 'xmr-ring', viewBox: '0 0 56 56', 'aria-hidden': 'true' },
+      svg('circle', { class: 'xmr-ring-bg', cx: '28', cy: '28', r: String(RING_R) }),
+      R.ringFg
+    );
+
+    R.fabPct = h('span', { class: 'xmr-fab-pct' });
+    R.fabBadge = h('span', { class: 'xmr-fab-badge', hidden: true });
+    R.fabTip = h('span', { class: 'xmr-fab-tip' }, '互关雷达');
+    R.fab = h('button', { class: 'xmr-fab', type: 'button', 'aria-label': '互关雷达 for X' }, ring, icon, R.fabPct);
+    R.dock = h('div', { class: 'xmr-dock' }, R.fabTip, R.fab, R.fabBadge);
+
+    bindDockDrag();
+    return R.dock;
+  }
+
+  function placeDock(y) {
+    if (!R.dock) return;
+    const max = window.innerHeight - 56 - 12;
+    DOCK.y = Math.max(12, Math.min(max, y == null ? window.innerHeight - 56 - 96 : y));
+    R.dock.style.top = DOCK.y + 'px';
+    placePanel();
+  }
+
+  function placePanel() {
+    if (!R.panel || R.panel.hidden) return;
+    const ph = R.panel.offsetHeight || 640;
+    const dockY = DOCK.y == null ? window.innerHeight - 56 - 96 : DOCK.y;
+    const top = Math.max(12, Math.min(window.innerHeight - ph - 12, dockY + 56 - ph));
+    R.panel.style.top = top + 'px';
+  }
+
+  function bindDockDrag() {
+    let drag = null;
+    R.fab.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      drag = { y: e.clientY, top: DOCK.y, moved: false };
+      R.fab.setPointerCapture(e.pointerId);
+    });
+    R.fab.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const dy = e.clientY - drag.y;
+      if (!drag.moved && Math.abs(dy) < 5) return;
+      drag.moved = true;
+      R.dock.classList.add('dragging');
+      placeDock(drag.top + dy);
+    });
+    R.fab.addEventListener('pointerup', () => {
+      if (!drag) return;
+      const moved = drag.moved;
+      drag = null;
+      R.dock.classList.remove('dragging');
+      if (moved) {
+        chrome.storage.local.set({ [DOCK_Y_KEY]: DOCK.y / window.innerHeight }).catch(() => {});
+      } else {
+        togglePanel();
+      }
+    });
+    R.fab.addEventListener('pointercancel', () => {
+      drag = null;
+      R.dock.classList.remove('dragging');
+    });
+    window.addEventListener('resize', () => placeDock(DOCK.y));
+  }
+
+  function updateBadge() {
+    if (!R.fabBadge || !S.st) return;
+    const realUnfCount = Object.values(S.st.unfollowers).filter(
+      (u) => !S.st.whitelist[u.id] && E.classifyAccountState(u) === 'real'
+    ).length;
+    R.fabBadge.hidden = !realUnfCount || S.scanning;
+    R.fabBadge.textContent = realUnfCount > 99 ? '99+' : String(realUnfCount);
+    R.fabTip.textContent = S.scanning
+      ? '扫描中…'
+      : realUnfCount
+      ? `${realUnfCount} 人取关了你`
+      : '互关雷达';
+  }
+
+  function setFabProgress(pct, count) {
+    const busy = pct != null || count != null;
+    R.dock.classList.toggle('busy', busy);
+    R.dock.classList.toggle('indet', busy && pct == null);
+    R.ringFg.style.strokeDashoffset = pct == null ? RING_C * 0.75 : RING_C * (1 - pct / 100);
+    R.fabPct.textContent = !busy ? '' : pct != null ? pct + '%' : String(count || 0);
+    updateBadge();
+  }
+
+  // ---------- 跟随 X 浅色 / 暗蓝 / 纯黑主题 ----------
+  function parseRgb(colorStr) {
+    if (!colorStr) return null;
+    if (colorStr[0] === '#') {
+      const hex =
+        colorStr.length === 4
+          ? colorStr.replace(/\w/g, (c) => c + c).slice(1)
+          : colorStr.slice(1, 7);
+      const n = parseInt(hex, 16);
+      return Number.isNaN(n) ? null : [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+    const m = colorStr.match(/[\d.]+/g);
+    if (!m || m.length < 3) return null;
+    if (m.length >= 4 && Number(m[3]) < 0.5) return null;
+    return m.slice(0, 3).map(Number);
+  }
+
+  function detectThemeMode() {
+    const meta = document.querySelector('meta[name="theme-color"]');
+    for (const c of [getComputedStyle(document.body).backgroundColor, meta && meta.content]) {
+      const rgb = parseRgb(c);
+      if (rgb) {
+        const lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+        if (lum < 15) return 'lightsout';
+        if (lum < 128) return 'dim';
+        return 'light';
+      }
+    }
+    return matchMedia('(prefers-color-scheme: dark)').matches ? 'dim' : 'light';
+  }
+
+  function applyTheme() {
+    const mode = detectThemeMode();
+    root.classList.toggle('xmr-dark', mode !== 'light');
+    root.classList.toggle('xmr-lightsout', mode === 'lightsout');
+  }
+
+  let themeRaf = 0;
+  const scheduleTheme = () => {
+    if (themeRaf) return;
+    themeRaf = requestAnimationFrame(() => {
+      themeRaf = 0;
+      applyTheme();
+    });
+  };
+  new MutationObserver(scheduleTheme).observe(document.body, {
+    attributes: true,
+    attributeFilter: ['style', 'class'],
+  });
+  new MutationObserver(scheduleTheme).observe(document.head, {
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['content'],
+  });
+
+  // ---------- 主面板 DOM 骨架 ----------
+  const root = h('div', { id: 'xmr-root' });
+
+  const panel = h(
+    'div',
+    { class: 'xmr-panel', hidden: true },
+    // 头部
+    h(
+      'div',
+      { class: 'xmr-head' },
+      h(
+        'div',
+        null,
+        h('div', { class: 'xmr-title' }, '互关雷达 for X', h('span', { class: 'xmr-ver' }, 'v1.0')),
+        ref('sub', h('div', { class: 'xmr-sub' }))
+      ),
+      h(
+        'button',
+        { class: 'xmr-x', type: 'button', title: '收起面板', onclick: () => togglePanel(false) },
+        '×'
+      )
+    ),
+    // 仪表盘概览
+    ref('statsBar', h('div', { class: 'xmr-stats' })),
+    // 扫描控制栏
+    h(
+      'div',
+      { class: 'xmr-bar' },
+      ref(
+        'scanBtn',
+        h('button', { class: 'xmr-btn pri', type: 'button', onclick: () => startScan() }, '开始扫描')
+      ),
+      ref(
+        'stopBtn',
+        h(
+          'button',
+          { class: 'xmr-btn danger', type: 'button', hidden: true, onclick: () => stopScan() },
+          '停止扫描'
+        )
+      ),
+      ref('prog', h('span', { class: 'xmr-prog' }))
+    ),
+    // 扫描进度条
+    ref(
+      'pwrap',
+      h(
+        'div',
+        { class: 'xmr-pwrap', hidden: true },
+        ref('pbar', h('div', { class: 'xmr-pbar' }, ref('pfill', h('div', { class: 'xmr-pfill' })))),
+        ref('ptext', h('div', { class: 'xmr-ptext' }))
+      )
+    ),
+    // 本次变化横幅
+    ref('deltaBanner', h('div', { class: 'xmr-delta', hidden: true })),
+    // 主标签页
+    h(
+      'div',
+      { class: 'xmr-tabs' },
+      ref(
+        'tabUnf',
+        h(
+          'button',
+          { type: 'button', class: 'on', onclick: () => setTab('unf') },
+          '取关了我 ',
+          ref('cUnf', h('b', null, '0'))
+        )
+      ),
+      ref(
+        'tabNfb',
+        h(
+          'button',
+          { type: 'button', onclick: () => setTab('nfb') },
+          '未回关 ',
+          ref('cNfb', h('b', null, '0'))
+        )
+      ),
+      ref(
+        'tabMut',
+        h(
+          'button',
+          { type: 'button', onclick: () => setTab('mut') },
+          '全部互关 ',
+          ref('cMut', h('b', null, '0'))
+        )
+      ),
+      ref(
+        'tabWl',
+        h(
+          'button',
+          { type: 'button', onclick: () => setTab('wl') },
+          '白名单 ',
+          ref('cWl', h('b', null, '0'))
+        )
+      ),
+      ref(
+        'tabSet',
+        h('button', { type: 'button', onclick: () => setTab('set') }, '设置与日志')
+      )
+    ),
+    // 真取关 / 账号异常子切换
+    ref(
+      'kinds',
+      h(
+        'div',
+        { class: 'xmr-kinds' },
+        ref(
+          'kindReal',
+          h(
+            'button',
+            { type: 'button', class: 'on', onclick: () => setKind('real') },
+            '真的取关 ',
+            ref('cReal', h('b', null, '0'))
+          )
+        ),
+        ref(
+          'kindOdd',
+          h(
+            'button',
+            {
+              type: 'button',
+              title: '对方被 X 限制或清空了关注列表，并非主动取消关注你',
+              onclick: () => setKind('odd'),
+            },
+            '账号异常 ',
+            ref('cOdd', h('b', null, '0'))
+          )
+        )
+      )
+    ),
+    // 多维筛选条
+    ref(
+      'filtersWrap',
+      h(
+        'div',
+        { class: 'xmr-filters' },
+        h(
+          'div',
+          { class: 'xmr-filter-row' },
+          ref(
+            'qInput',
+            h('input', {
+              class: 'xmr-q',
+              type: 'search',
+              placeholder: '搜索昵称 / @用户名 / 简介…',
+              oninput: (e) => {
+                S.query = e.target.value;
+                resetPaging();
+                render();
+              },
+            })
+          )
+        ),
+        h(
+          'div',
+          { class: 'xmr-filter-row xmr-selects' },
+          ref(
+            'blueSel',
+            h(
+              'select',
+              {
+                class: 'xmr-sel',
+                onchange: (e) => {
+                  S.blueFilter = e.target.value;
+                  resetPaging();
+                  render();
+                },
+              },
+              h('option', { value: 'all' }, '认证：全部'),
+              h('option', { value: 'blue' }, '仅看蓝V'),
+              h('option', { value: 'nonblue' }, '仅非蓝V')
+            )
+          ),
+          ref(
+            'followerSel',
+            h(
+              'select',
+              {
+                class: 'xmr-sel',
+                onchange: (e) => {
+                  S.followerRange = e.target.value;
+                  resetPaging();
+                  render();
+                },
+              },
+              h('option', { value: 'all' }, '粉丝：不限'),
+              h('option', { value: 'lt1k' }, '< 1千粉丝'),
+              h('option', { value: '1k_10k' }, '1千 - 1万'),
+              h('option', { value: '10k_100k' }, '1万 - 10万'),
+              h('option', { value: 'gt100k' }, '> 10万大V')
+            )
+          ),
+          ref(
+            'flagSel',
+            h(
+              'select',
+              {
+                class: 'xmr-sel',
+                onchange: (e) => {
+                  S.flagFilter = e.target.value;
+                  resetPaging();
+                  render();
+                },
+              },
+              h('option', { value: 'all' }, '特征：全部'),
+              h('option', { value: 'zeroTweets' }, '0 推文'),
+              h('option', { value: 'noBio' }, '无简介'),
+              h('option', { value: 'defaultAvatar' }, '默认头像'),
+              h('option', { value: 'protected' }, '锁推账号'),
+              h('option', { value: 'highRatio' }, '高关粉比'),
+              h('option', { value: 'restricted' }, '账号受限')
+            )
+          ),
+          ref(
+            'sortSel',
+            h(
+              'select',
+              {
+                class: 'xmr-sel',
+                onchange: (e) => {
+                  S.sortBy = e.target.value;
+                  resetPaging();
+                  render();
+                },
+              },
+              h('option', { value: 'detected_desc' }, '按发现时间'),
+              h('option', { value: 'followers_desc' }, '粉丝从高到低'),
+              h('option', { value: 'followers_asc' }, '粉丝从低到高'),
+              h('option', { value: 'tweets_asc' }, '推文从少到多'),
+              h('option', { value: 'following_desc' }, '关注数从高到低')
+            )
+          )
+        )
+      )
+    ),
+    ref('hint', h('div', { class: 'xmr-hint' })),
+    ref('list', h('div', { class: 'xmr-list' })),
+    ref('settingsView', h('div', { class: 'xmr-settings', hidden: true })),
+    // 底部防风控操作栏
+    ref(
+      'foot',
+      h(
+        'div',
+        { class: 'xmr-foot' },
+        h(
+          'div',
+          { class: 'xmr-foot-left' },
+          ref(
+            'pickSuggestBtn',
+            h(
+              'button',
+              { class: 'xmr-btn sm', type: 'button', onclick: () => selectFirstN(getBatchSuggest()) },
+              '选前20'
+            )
+          ),
+          h(
+            'button',
+            { class: 'xmr-btn sm', type: 'button', onclick: () => selectFirstN(50) },
+            '选前50'
+          ),
+          h(
+            'button',
+            { class: 'xmr-btn sm', type: 'button', onclick: () => clearSelection() },
+            '清空'
+          ),
+          ref('selN', h('span', { class: 'xmr-seln' }))
+        ),
+        h(
+          'div',
+          { class: 'xmr-foot-right' },
+          h('button', { class: 'xmr-btn sm', type: 'button', onclick: () => exportCsv() }, '导出CSV'),
+          ref(
+            'bulkBtn',
+            h(
+              'button',
+              { class: 'xmr-btn sm danger', type: 'button', onclick: () => bulkUnfollow() },
+              '取关选中'
+            )
+          )
+        )
+      )
+    )
+  );
+
+  R.panel = panel;
+  root.append(buildDock(), panel);
+
+  // ---------- 辅助交互方法 ----------
+  function getBatchSuggest() {
+    return (S.st && S.st.settings && S.st.settings.batchSuggest) || 20;
+  }
+
+  function setProg(msg, isErr) {
+    S.progressMsg = msg || '';
+    S.progressErr = !!isErr;
+    R.prog.textContent = S.progressMsg;
+    R.prog.classList.toggle('err', S.progressErr);
+  }
+
+  function togglePanel(force) {
+    const show = force === undefined ? R.panel.hidden : force;
+    R.panel.hidden = !show;
+    if (!show && R.card) hideCard(true);
+    R.dock.classList.toggle('open', show);
+    if (show) {
+      applyTheme();
+      render();
+      placePanel();
+    }
+  }
+
+  function resetPaging() {
+    S.limit = PAGE_SIZE;
+    if (R.list) R.list.scrollTop = 0;
+  }
+
+  function setTab(tab) {
+    S.tab = tab;
+    S.sel.clear();
+    if (tab === 'unf') S.sortBy = 'detected_desc';
+    else if (tab === 'nfb' || tab === 'mut') S.sortBy = 'followers_desc';
+    else if (tab === 'wl') S.sortBy = 'detected_desc';
+    if (R.sortSel) R.sortSel.value = S.sortBy;
+
+    R.tabUnf.classList.toggle('on', tab === 'unf');
+    R.tabNfb.classList.toggle('on', tab === 'nfb');
+    R.tabMut.classList.toggle('on', tab === 'mut');
+    R.tabWl.classList.toggle('on', tab === 'wl');
+    R.tabSet.classList.toggle('on', tab === 'set');
+
+    resetPaging();
+    render();
+  }
+
+  function setKind(kind) {
+    S.kind = kind;
+    S.sel.clear();
+    R.kindReal.classList.toggle('on', kind === 'real');
+    R.kindOdd.classList.toggle('on', kind === 'odd');
+    resetPaging();
+    render();
+  }
+
+  function sourceListForTab(tab) {
+    const st = S.st;
+    if (!st) return [];
+    if (tab === 'unf') return Object.values(st.unfollowers);
+    if (tab === 'nfb') return st.nonFollowback;
+    if (tab === 'mut') return st.mutualList;
+    if (tab === 'wl') return Object.values(st.whitelist);
+    return [];
+  }
+
+  function currentFilteredList() {
+    return E.filterAndSortUsers(sourceListForTab(S.tab), S.st, {
+      tab: S.tab,
+      kind: S.kind,
+      blueFilter: S.blueFilter,
+      followerRange: S.followerRange,
+      flagFilter: S.flagFilter,
+      query: S.query,
+      sortBy: S.sortBy,
+    });
+  }
+
+  function selectFirstN(n) {
+    if (S.bulk) return;
+    const list = S.shownList || currentFilteredList();
+    S.sel.clear();
+    for (let i = 0; i < Math.min(n, list.length); i++) {
+      S.sel.add(list[i].id);
+    }
+    render();
+  }
+
+  function clearSelection() {
+    if (S.bulk) return;
+    S.sel.clear();
+    render();
+  }
+
+  // ---------- 渲染统计条 / 列表 / 设置与日志 ----------
+  const rowMeta = new Map();
+
+  function renderStatsBar() {
+    const st = S.st;
+    const total = st.lastCount || 0;
+    const mutualN = st.mutualList.length;
+    const nfbN = st.nonFollowback.length;
+    const ratio = total > 0 ? Math.round((mutualN / total) * 100) : 0;
+    const quota = E.getDailyQuota(st, Date.now());
+    const quotaClass = quota.reached ? 'danger' : quota.used >= quota.limit * 0.8 ? 'warn' : '';
+
+    R.statsBar.replaceChildren(
+      h('div', { class: 'xmr-stat' }, h('span', { class: 'k' }, '关注总数'), h('b', null, String(total))),
+      h(
+        'div',
+        { class: 'xmr-stat' },
+        h('span', { class: 'k' }, '互关率'),
+        h('b', null, total ? `${ratio}%` : '—')
+      ),
+      h('div', { class: 'xmr-stat' }, h('span', { class: 'k' }, '未回关'), h('b', null, String(nfbN))),
+      h(
+        'div',
+        { class: 'xmr-stat ' + quotaClass, title: '每日安全取关配额，可在「设置与日志」修改上限' },
+        h('span', { class: 'k' }, '今日取关'),
+        h('b', null, `${quota.used}/${quota.limit}`)
+      )
+    );
+  }
+
+  function renderDeltaBanner() {
+    const d = S.st && S.st.lastDelta;
+    if (!d) {
+      R.deltaBanner.hidden = true;
+      return;
+    }
+    R.deltaBanner.hidden = false;
+    if (d.isBaseline) {
+      R.deltaBanner.textContent = `首次基线已建立：记录 ${d.mutualCount} 个互关账号，后续再次扫描即可捕捉新取关。`;
+      return;
+    }
+    const parts = [
+      `本次对比：新取关 +${d.newUnfollowers}`,
+      `新增互关 +${d.newMutuals}`,
+      `重新回关 +${d.refollowed}`,
+    ];
+    if (d.partial) parts.push('（部分扫描）');
+    R.deltaBanner.textContent = parts.join(' · ');
+  }
+
+  function renderTagChips(u) {
+    const chips = [];
+    const flags = E.extractAccountFlags(u);
+    if (S.tab === 'unf') {
+      if (flags.state === 'restricted') {
+        chips.push(
+          h('span', { class: 'xmr-tag warn', title: 'X 对该账号施加了限制，并非主动取关' }, '受限')
+        );
+      } else if (flags.state === 'cleared') {
+        chips.push(
+          h('span', { class: 'xmr-tag', title: '对方当前关注数为 0，可能账号异常或清空' }, '关注为0')
+        );
+      }
+    }
+    if (flags.zeroTweets) chips.push(h('span', { class: 'xmr-tag muted' }, '0推文'));
+    if (flags.defaultAvatar) chips.push(h('span', { class: 'xmr-tag muted' }, '默认头像'));
+    if (flags.isProtected) chips.push(h('span', { class: 'xmr-tag muted' }, '锁推'));
+    if (flags.highRatio) chips.push(h('span', { class: 'xmr-tag warn' }, '高关粉比'));
+    return chips;
+  }
+
+  function renderUserRow(u) {
+    const status = S.rowStatus[u.id];
+    const metaParts = [
+      u.followers != null ? fmtNum(u.followers) + ' 粉' : '粉丝未知',
+      u.statusesCount != null ? fmtNum(u.statusesCount) + ' 推文' : null,
+      u.detectedAt ? '发现 ' + E.formatDateTime(u.detectedAt).slice(5) : null,
+      u.addedAt ? '保护于 ' + E.formatDateTime(u.addedAt).slice(5) : null,
+    ].filter(Boolean);
+
+    const metaSpan = h('span', null, metaParts.join(' · '));
+    rowMeta.set(u.id, { el: metaSpan, u });
+
+    const actions = [];
+    if (S.tab === 'wl') {
+      actions.push(
+        h(
+          'button',
+          {
+            class: 'xmr-btn sm',
+            type: 'button',
+            onclick: () => removeWhitelistItem(u),
+          },
+          '移出'
+        )
+      );
+    } else {
+      actions.push(
+        h(
+          'button',
+          {
+            class: 'xmr-btn sm danger',
+            type: 'button',
+            disabled: S.bulk,
+            onclick: () => unfollowSingle(u),
+          },
+          '取关'
+        ),
+        h(
+          'button',
+          {
+            class: 'xmr-btn sm',
+            type: 'button',
+            title: '加入白名单保护，后续扫描与批量操作将自动跳过',
+            onclick: () => whitelistUser(u),
+          },
+          '白名单'
+        )
+      );
+    }
+
+    return h(
+      'div',
+      { class: 'xmr-row' },
+      S.tab !== 'wl'
+        ? h('input', {
+            type: 'checkbox',
+            checked: S.sel.has(u.id),
+            onchange: (e) => {
+              if (e.target.checked) S.sel.add(u.id);
+              else S.sel.delete(u.id);
+              updateFoot();
+            },
+          })
+        : null,
+      h('img', {
+        class: 'xmr-av',
+        'data-uid': u.id,
+        src: u.avatar || '',
+        loading: 'lazy',
+        decoding: 'async',
+        alt: '',
+      }),
+      h(
+        'div',
+        { class: 'xmr-info' },
+        h(
+          'div',
+          { class: 'xmr-name' },
+          h('span', { class: 'xmr-nm', 'data-uid': u.id }, u.name || u.screen_name),
+          u.blue
+            ? h(
+                'span',
+                {
+                  class: 'xmr-badge' + (u.verifiedType === 'Business' ? ' gold' : ''),
+                  title: '已认证',
+                },
+                '✓'
+              )
+            : null,
+          ...renderTagChips(u)
+        ),
+        h(
+          'a',
+          {
+            class: 'xmr-handle',
+            'data-uid': u.id,
+            href: '/' + u.screen_name,
+            target: '_blank',
+            rel: 'noopener',
+          },
+          '@' + u.screen_name
+        ),
+        h(
+          'div',
+          { class: 'xmr-meta' },
+          metaSpan,
+          status
+            ? h('span', { class: 'xmr-rs' + (status.err ? ' err' : '') }, ' · ' + status.text)
+            : null
+        )
+      ),
+      h('div', { class: 'xmr-acts' }, ...actions)
+    );
+  }
+
+  function renderSettingsView() {
+    const st = S.st;
+    const cfg = st.settings;
+
+    const minInp = h('input', { class: 'xmr-inp', type: 'number', min: 3, max: 60, value: cfg.delayMinSec });
+    const maxInp = h('input', { class: 'xmr-inp', type: 'number', min: 3, max: 120, value: cfg.delayMaxSec });
+    const limitInp = h('input', { class: 'xmr-inp', type: 'number', min: 5, max: 500, value: cfg.dailyLimit });
+    const batchInp = h('input', { class: 'xmr-inp', type: 'number', min: 5, max: 100, value: cfg.batchSuggest });
+    const errInp = h('input', { class: 'xmr-inp', type: 'number', min: 1, max: 10, value: cfg.maxConsecutiveErrors });
+
+    const importFileInput = h('input', {
+      type: 'file',
+      accept: 'application/json,.json',
+      hidden: true,
+      onchange: async (e) => {
+        const file = e.target.files && e.target.files[0];
+        e.target.value = '';
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const parsed = JSON.parse(text);
+          const replaceMode = confirm(
+            '请选择导入方式：\n点【确定】= 合并模式（保留当前基线并补充备份中的记录，推荐）\n点【取消】= 放弃本次导入'
+          );
+          if (!replaceMode) return;
+          S.st = E.importBackup(S.st, parsed, 'merge');
+          await saveState();
+          setProg('备份合并导入成功');
+          render();
+        } catch (err) {
+          setProg('导入失败：' + (err.message || String(err)), true);
+        }
+      },
+    });
+
+    const saveBtn = h(
+      'button',
+      {
+        class: 'xmr-btn pri sm',
+        type: 'button',
+        onclick: async () => {
+          S.st.settings = E.normalizeSettings({
+            delayMinSec: minInp.value,
+            delayMaxSec: maxInp.value,
+            dailyLimit: limitInp.value,
+            batchSuggest: batchInp.value,
+            maxConsecutiveErrors: errInp.value,
+          });
+          await saveState();
+          setProg('防风控参数已保存');
+          render();
+        },
+      },
+      '保存参数'
+    );
+
+    const logRows = st.actionLog.length
+      ? st.actionLog.slice(0, 60).map((item) =>
+          h(
+            'div',
+            { class: 'xmr-log-item' },
+            h(
+              'div',
+              { class: 'xmr-log-main' },
+              h('span', { class: 'xmr-log-name' }, item.name || item.screen_name || item.id),
+              h(
+                'a',
+                {
+                  class: 'xmr-handle',
+                  href: '/' + item.screen_name,
+                  target: '_blank',
+                  rel: 'noopener',
+                },
+                '@' + item.screen_name
+              )
+            ),
+            h(
+              'div',
+              { class: 'xmr-log-side' },
+              h('span', { class: 'xmr-log-time' }, E.formatDateTime(item.at).slice(5)),
+              h(
+                'a',
+                {
+                  class: 'xmr-btn sm',
+                  href: '/' + item.screen_name,
+                  target: '_blank',
+                  rel: 'noopener',
+                },
+                '主页'
+              )
+            )
+          )
+        )
+      : [h('div', { class: 'xmr-empty' }, '暂无取关操作记录')];
+
+    R.settingsView.replaceChildren(
+      h(
+        'div',
+        { class: 'xmr-card' },
+        h('div', { class: 'xmr-card-title' }, '防风控安全设置'),
+        h(
+          'div',
+          { class: 'xmr-form-grid' },
+          h('label', null, '最小间隔(秒)', minInp),
+          h('label', null, '最大间隔(秒)', maxInp),
+          h('label', null, '每日取关上限', limitInp),
+          h('label', null, '快捷勾选数量', batchInp),
+          h('label', null, '连续失败熔断', errInp)
+        ),
+        h('div', { class: 'xmr-card-actions' }, saveBtn)
+      ),
+      h(
+        'div',
+        { class: 'xmr-card' },
+        h('div', { class: 'xmr-card-title' }, '基线备份与数据迁移（JSON）'),
+        h(
+          'div',
+          { class: 'xmr-card-desc' },
+          '导出包含历史互关基线、取关记录、白名单与安全参数，换电脑或重装浏览器可随时合并恢复。'
+        ),
+        h(
+          'div',
+          { class: 'xmr-card-actions' },
+          h(
+            'button',
+            {
+              class: 'xmr-btn sm pri',
+              type: 'button',
+              onclick: () => exportJsonBackup(),
+            },
+            '导出 JSON 备份'
+          ),
+          h(
+            'button',
+            {
+              class: 'xmr-btn sm',
+              type: 'button',
+              onclick: () => importFileInput.click(),
+            },
+            '合并导入备份'
+          ),
+          importFileInput
+        )
+      ),
+      h(
+        'div',
+        { class: 'xmr-card' },
+        h(
+          'div',
+          { class: 'xmr-card-head' },
+          h('div', { class: 'xmr-card-title' }, `最近取关日志（${st.actionLog.length}）`),
+          st.actionLog.length
+            ? h(
+                'button',
+                {
+                  class: 'xmr-btn sm',
+                  type: 'button',
+                  onclick: async () => {
+                    if (!confirm('清空全部取关日志？')) return;
+                    S.st.actionLog = [];
+                    await saveState();
+                    render();
+                  },
+                },
+                '清空日志'
+              )
+            : null
+        ),
+        h('div', { class: 'xmr-log-list' }, ...logRows)
+      )
+    );
+  }
+
+  function render() {
+    updateBadge();
+    if (!S.st || R.panel.hidden) return;
+    const st = S.st;
+
+    const handle = getMyHandle();
+    R.sub.textContent =
+      (handle ? '@' + handle + ' · ' : '') +
+      (st.lastScanAt ? `上次扫描 ${E.formatDateTime(st.lastScanAt)}` : '尚未建立基线');
+
+    renderStatsBar();
+    renderDeltaBanner();
+
+    const unfNoWl = Object.values(st.unfollowers).filter((u) => !st.whitelist[u.id]);
+    const realCount = unfNoWl.filter((u) => E.classifyAccountState(u) === 'real').length;
+    const oddCount = unfNoWl.length - realCount;
+
+    R.cUnf.textContent = String(realCount);
+    R.cReal.textContent = String(realCount);
+    R.cOdd.textContent = String(oddCount);
+    R.cNfb.textContent = String(st.nonFollowback.filter((u) => !st.whitelist[u.id]).length);
+    R.cMut.textContent = String(st.mutualList.filter((u) => !st.whitelist[u.id]).length);
+    R.cWl.textContent = String(Object.keys(st.whitelist).length);
+
+    const isSettings = S.tab === 'set';
+    R.kinds.hidden = S.tab !== 'unf';
+    R.filtersWrap.hidden = isSettings;
+    R.list.hidden = isSettings;
+    R.foot.hidden = isSettings;
+    R.settingsView.hidden = !isSettings;
+
+    if (isSettings) {
+      R.hint.hidden = true;
+      renderSettingsView();
+      return;
+    }
+
+    let hint = '';
+    if (S.tab === 'unf') {
+      if (!st.lastScanAt) {
+        hint = '首次使用请先点击「开始扫描」建立互关基线；以后再次扫描即可精准揪出新取关的账号。';
+      } else if (!unfNoWl.length) {
+        hint = `当前互关基线 ${Object.keys(st.mutual).length} 人，暂未发现主动取关你的账号。`;
+      } else if (S.kind === 'odd') {
+        hint = '账号异常包含「受限」与「关注数为 0」：多为对方账号异常或被限制，通常不必急着取关。';
+      }
+    } else if (S.tab === 'wl') {
+      hint = '白名单中的账号在扫描和批量取关时会自动跳过保护，点击「移出」即可恢复。';
+    } else if (S.tab === 'mut') {
+      hint = '当前和你双向互关的所有账号，可提前将重要好友加入白名单。';
+    }
+    if (st.lastCount && st.unknown > st.lastCount * 0.5) {
+      hint += ' ⚠ 本次扫描有较多账号未返回关注状态，请留意 X 接口变更。';
+    }
+    R.hint.textContent = hint;
+    R.hint.hidden = !hint;
+
+    const filtered = currentFilteredList();
+    S.shownList = filtered;
+
+    const validIds = new Set(filtered.map((u) => u.id));
+    for (const id of [...S.sel]) {
+      if (!validIds.has(id)) S.sel.delete(id);
+    }
+
+    const slice = filtered.slice(0, S.limit);
+    rowMeta.clear();
+
+    const rows = slice.length
+      ? slice.map(renderUserRow)
+      : [
+          h(
+            'div',
+            { class: 'xmr-empty' },
+            st.lastScanAt ? '当前筛选条件下没有匹配账号' : '点击上方「开始扫描」开始检测'
+          ),
+        ];
+
+    if (filtered.length > slice.length) {
+      rows.push(
+        h(
+          'button',
+          {
+            class: 'xmr-more',
+            type: 'button',
+            onclick: () => {
+              S.limit += PAGE_SIZE;
+              render();
+            },
+          },
+          `加载更多（剩余 ${filtered.length - slice.length} 个）`
+        )
+      );
+    }
+
+    const prevTop = R.list.scrollTop;
+    R.list.replaceChildren(...rows);
+    R.list.scrollTop = prevTop;
+
+    R.pickSuggestBtn.textContent = `选前${getBatchSuggest()}`;
+    updateFoot();
+  }
+
+  function updateFoot() {
+    R.selN.textContent = S.sel.size ? `已选 ${S.sel.size}` : '';
+    R.bulkBtn.hidden = S.tab === 'wl';
+    R.pickSuggestBtn.hidden = S.tab === 'wl';
+  }
+
+  // ---------- 仿 X 悬停信息名片 ----------
+  const HOVER = { timer: 0, hideTimer: 0, uid: null, anchor: null };
+  const KNOWN_CACHE = new Map();
+  const PROFILE_CACHE = new Map();
+  let profileSaveTimer = 0;
+
+  function bigAvatar(url) {
+    return (url || '').replace(/_(normal|bigger|mini)\.(\w+)$/, '_200x200.$2');
+  }
+
+  function knownLine(k) {
+    const names = k.users.map((x) => x.name || '@' + x.screen_name);
+    if (!k.total) return '暂无你关注的人关注此账号';
+    if (k.total === 1) return `${names[0]} 关注了此账号`;
+    if (k.total === 2) return `${names[0]} 和 ${names[1]} 关注了此账号`;
+    return `${names.slice(0, 2).join('、')} 等 ${k.total} 位关注者也关注了TA`;
+  }
+
+  function loadKnownInto(u, box) {
+    const hit = KNOWN_CACHE.get(u.id);
+    if (hit && !(hit instanceof Promise)) {
+      if (!hit.ok) return box.remove();
+      box.replaceChildren(
+        hit.users.length
+          ? h(
+              'span',
+              { class: 'xmr-hc-kav' },
+              hit.users.map((x) => h('img', { src: x.avatar || '', alt: '' }))
+            )
+          : null,
+        h('span', { class: 'xmr-hc-ktxt' }, knownLine(hit))
+      );
+      box.classList.remove('loading');
+      return;
+    }
+    const p = hit || callPage('knownFollowers', { id: u.id });
+    KNOWN_CACHE.set(u.id, p);
+    p.then((res) => {
+      KNOWN_CACHE.set(u.id, res && res.ok ? res : { ok: false });
+      if (box.isConnected) loadKnownInto(u, box);
+    });
+  }
+
+  function ensureProfile(u) {
+    if (u.bio !== undefined && u.statusesCount !== undefined) return;
+    if (PROFILE_CACHE.has(u.id)) return;
+    const p = callPage('userProfile', { screenName: u.screen_name });
+    PROFILE_CACHE.set(u.id, p);
+    p.then((res) => {
+      if (!res || !res.ok || !res.user) return;
+      const f = res.user;
+      const targets = [
+        S.st.unfollowers[u.id],
+        S.st.whitelist[u.id],
+        ...S.st.nonFollowback.filter((x) => x.id === u.id),
+        ...S.st.mutualList.filter((x) => x.id === u.id),
+        u,
+      ];
+      for (const item of targets) {
+        if (!item) continue;
+        item.bio = f.bio || '';
+        if (f.followers != null) item.followers = f.followers;
+        if (f.followingCount != null) item.followingCount = f.followingCount;
+        if (f.statusesCount != null) item.statusesCount = f.statusesCount;
+        if (f.avatar) item.avatar = f.avatar;
+      }
+      clearTimeout(profileSaveTimer);
+      profileSaveTimer = setTimeout(() => saveState().catch(() => {}), 2000);
+      if (HOVER.uid === u.id && !R.card.hidden && HOVER.anchor && HOVER.anchor.isConnected) {
+        showCard(HOVER.anchor, u);
+      }
+    });
+  }
+
+  function showCard(anchor, u) {
+    clearTimeout(HOVER.hideTimer);
+    HOVER.uid = u.id;
+    HOVER.anchor = anchor;
+    ensureProfile(u);
+
+    const url = '/' + u.screen_name;
+    const knownBox = h('div', { class: 'xmr-hc-known loading' });
+    loadKnownInto(u, knownBox);
+    const isWl = !!(S.st && S.st.whitelist[u.id]);
+
+    R.card.replaceChildren(
+      h(
+        'div',
+        { class: 'xmr-hc-top' },
+        h(
+          'a',
+          { href: url, target: '_blank', rel: 'noopener' },
+          h('img', { class: 'xmr-hc-av', src: bigAvatar(u.avatar), alt: '' })
+        ),
+        h(
+          'div',
+          { class: 'xmr-hc-btns' },
+          h(
+            'button',
+            {
+              class: 'xmr-btn sm',
+              type: 'button',
+              onclick: () => {
+                hideCard(true);
+                isWl ? removeWhitelistItem(u) : whitelistUser(u);
+              },
+            },
+            isWl ? '移出白名单' : '白名单保护'
+          ),
+          h(
+            'button',
+            {
+              class: 'xmr-btn sm danger',
+              type: 'button',
+              disabled: S.bulk,
+              onclick: () => {
+                hideCard(true);
+                unfollowSingle(u);
+              },
+            },
+            '取消关注'
+          )
+        )
+      ),
+      h(
+        'div',
+        { class: 'xmr-hc-name' },
+        h('a', { href: url, target: '_blank', rel: 'noopener' }, u.name || u.screen_name),
+        u.blue
+          ? h('span', { class: 'xmr-badge' + (u.verifiedType === 'Business' ? ' gold' : '') }, '✓')
+          : null
+      ),
+      h(
+        'div',
+        { class: 'xmr-hc-handle' },
+        h('a', { href: url, target: '_blank', rel: 'noopener' }, '@' + u.screen_name),
+        u.followedBy ? h('span', { class: 'xmr-hc-fy' }, '关注了你') : null
+      ),
+      u.bio ? h('div', { class: 'xmr-hc-bio' }, u.bio) : null,
+      h(
+        'div',
+        { class: 'xmr-hc-counts' },
+        h(
+          'a',
+          { href: url + '/following', target: '_blank', rel: 'noopener' },
+          h('b', null, fmtFull(u.followingCount)),
+          ' 正在关注'
+        ),
+        h(
+          'a',
+          { href: url + '/verified_followers', target: '_blank', rel: 'noopener' },
+          h('b', null, fmtFull(u.followers)),
+          ' 关注者'
+        ),
+        h('span', null, h('b', null, fmtFull(u.statusesCount)), ' 推文')
+      ),
+      knownBox,
+      h('a', { class: 'xmr-hc-profile', href: url, target: '_blank', rel: 'noopener' }, '查看 X 主页')
+    );
+
+    R.card.hidden = false;
+    const rect = anchor.getBoundingClientRect();
+    const w = R.card.offsetWidth;
+    const ch = R.card.offsetHeight;
+    const left = Math.max(8, Math.min(window.innerWidth - w - 8, rect.left - 12));
+    let top = rect.bottom + 8;
+    if (top + ch > window.innerHeight - 8) top = Math.max(8, rect.top - ch - 8);
+    R.card.style.left = left + 'px';
+    R.card.style.top = top + 'px';
+  }
+
+  function hideCard(now) {
+    clearTimeout(HOVER.timer);
+    clearTimeout(HOVER.hideTimer);
+    const go = () => {
+      if (R.card) R.card.hidden = true;
+      HOVER.uid = null;
+    };
+    if (now) go();
+    else HOVER.hideTimer = setTimeout(go, 240);
+  }
+
+  R.card = h('div', { class: 'xmr-hcard', hidden: true });
+  R.card.addEventListener('mouseenter', () => clearTimeout(HOVER.hideTimer));
+  R.card.addEventListener('mouseleave', () => hideCard());
+  root.append(R.card);
+
+  R.list.addEventListener('mouseover', (e) => {
+    const t = e.target.closest && e.target.closest('[data-uid]');
+    if (!t || t.contains(e.relatedTarget)) return;
+    const m = rowMeta.get(t.dataset.uid);
+    if (!m) return;
+    clearTimeout(HOVER.timer);
+    clearTimeout(HOVER.hideTimer);
+    if (HOVER.uid === m.u.id && !R.card.hidden) return;
+    HOVER.timer = setTimeout(() => showCard(t, m.u), 380);
+  });
+  R.list.addEventListener('mouseout', (e) => {
+    const t = e.target.closest && e.target.closest('[data-uid]');
+    if (!t || t.contains(e.relatedTarget)) return;
+    hideCard();
+  });
+  R.list.addEventListener('scroll', () => hideCard(true), { passive: true });
+
+  // ---------- 白名单操作 ----------
+  async function whitelistUser(u) {
+    S.st = E.addToWhitelist(S.st, u, '', Date.now());
+    S.sel.delete(u.id);
+    await saveState();
+    setProg(`已将 @${u.screen_name} 加入白名单保护`);
+    render();
+  }
+
+  async function removeWhitelistItem(u) {
+    S.st = E.removeFromWhitelist(S.st, u.id);
+    await saveState();
+    setProg(`已将 @${u.screen_name} 移出白名单`);
+    render();
+  }
+
+  // ---------- 扫描流程 ----------
+  const SC = { token: 0, t0: 0, timer: 0, count: 0, total: 0, note: '' };
+
+  function drawProgress() {
+    if (!S.scanning) return;
+    const { count, total, t0 } = SC;
+    const elapsed = Date.now() - t0;
+    const pct = total ? Math.min(99, Math.floor((count / total) * 100)) : 0;
+    R.pfill.style.width = total ? pct + '%' : '';
+    R.pbar.classList.toggle('indet', !total);
+
+    let txt = total ? `已扫描 ${count} / ${total}（${pct}%）` : `已扫描 ${count} 个`;
+    txt += ` · 用时 ${fmtDur(elapsed)}`;
+    if (total && count > 20 && count < total) {
+      txt += ` · 预计剩余 ${fmtDur((elapsed / count) * (total - count))}`;
+    }
+    R.ptext.textContent = txt;
+    setFabProgress(total ? pct : null, count);
+    if (SC.note) setProg(SC.note);
+  }
+
+  function onScanProgress(d) {
+    SC.count = d.count || 0;
+    if (d.total) SC.total = d.total;
+    SC.note = d.note || '';
+    drawProgress();
+  }
+
+  function setScanningUI(on) {
+    S.scanning = on;
+    R.scanBtn.hidden = on;
+    R.stopBtn.hidden = !on;
+    R.stopBtn.disabled = false;
+    R.stopBtn.textContent = '停止扫描';
+    R.pwrap.hidden = !on;
+    root.classList.toggle('xmr-busy', on);
+    clearInterval(SC.timer);
+    if (on) SC.timer = setInterval(drawProgress, 1000);
+    else setFabProgress(null, null);
+  }
+
+  async function startScan() {
+    if (S.scanning || S.bulk) return;
+    const handle = getMyHandle();
+    if (!handle) {
+      setProg('未识别到当前账号，请刷新页面或确认已登录', true);
+      return;
+    }
+    const targetPath = '/' + handle + '/following';
+    const onFollowingPage = location.pathname.toLowerCase() === targetPath.toLowerCase();
+    const token = ++SC.token;
+    const domTotal = readFollowingCountFromDom(handle);
+
+    Object.assign(SC, {
+      t0: Date.now(),
+      count: 0,
+      total: domTotal || S.st.lastCount || 0,
+      note: '',
+    });
+
+    setScanningUI(true);
+    setProg('正在连接关注列表接口…');
+    drawProgress();
+
+    const res = await callPage('scan', {
+      viewerId,
+      allowScroll: onFollowingPage,
+      expectTotal: SC.total,
+    });
+    if (token !== SC.token) return;
+    setScanningUI(false);
+
+    if (res.needScroll) {
+      sessionStorage.setItem('xmr_autoscan', '1');
+      setProg('高速模式不可用，正在跳转关注页改用滚动采集…');
+      setTimeout(() => {
+        location.href = targetPath;
+      }, 700);
+      return;
+    }
+
+    await finishScan(res, Date.now() - SC.t0);
+  }
+
+  function stopScan() {
+    if (!S.scanning) return;
+    R.stopBtn.disabled = true;
+    R.stopBtn.textContent = '正在停止…';
+    SC.note = '正在保存已扫描到的数据…';
+    setProg(SC.note);
+    window.postMessage({ source: SRC_IN, type: 'stopScan' }, location.origin);
+    const token = SC.token;
+    setTimeout(() => {
+      if (S.scanning && token === SC.token) {
+        SC.token++;
+        setScanningUI(false);
+        setProg('已停止扫描');
+      }
+    }, 3000);
+  }
+
+  async function finishScan(res, elapsed) {
+    if (res.error) {
+      setProg(res.error, true);
+      return;
+    }
+    const users = res.users || [];
+    if (!users.length) {
+      setProg(res.aborted ? '已停止，暂未读到数据' : '未读取到关注列表，请刷新后重试', !res.aborted);
+      return;
+    }
+
+    const mutualN = users.filter((u) => u.followedBy === true).length;
+    if (users.length >= 20 && mutualN === 0) {
+      setProg('返回结果中缺少回关标记，可能接口变更，本次结果已忽略以防误判', true);
+      return;
+    }
+
+    const partial = !!res.aborted;
+    const { nextState, delta } = E.reconcileScan(S.st, users, {
+      now: Date.now(),
+      endReached: !!res.endReached && !partial,
+      partial,
+    });
+    S.st = nextState;
+    await saveState();
+
+    const modeLabel =
+      res.mode === 'fast'
+        ? '高速接口'
+        : '滚动模式' + (res.fastErr ? `（高速失败：${res.fastErr}）` : '');
+
+    let summary = partial
+      ? `已停止：保存 ${users.length} 个关注`
+      : `扫描完成：共 ${users.length} 关注（互关 ${delta.mutualCount}，未回关 ${delta.nonFollowbackCount}）`;
+    if (!delta.isBaseline) summary += `，新取关 ${delta.newUnfollowers}`;
+    summary += ` · ${fmtDur(elapsed)} · ${modeLabel}`;
+    if (!partial && !res.endReached) {
+      summary += ' ⚠ 列表可能未拉取完整，如数量差异较大请重扫';
+    }
+    setProg(summary);
+
+    if (delta.newUnfollowers > 0) setTab('unf');
+    else render();
+  }
+
+  // ---------- 取关与防风控熔断 ----------
+  async function executeSingleUnfollow(u) {
+    if (S.st.whitelist[u.id]) {
+      return { ok: false, skipped: true, error: '白名单受保护账号' };
+    }
+    const quota = E.getDailyQuota(S.st, Date.now());
+    if (quota.reached) {
+      return {
+        ok: false,
+        quotaReached: true,
+        error: `已达到今日安全上限 (${quota.limit})`,
+      };
+    }
+
+    S.rowStatus[u.id] = { text: '取关中…' };
+    render();
+
+    let res = await callPage('unfollow', { id: u.id });
+    if (res && res.rateLimited) {
+      S.rowStatus[u.id] = { text: res.error, err: true };
+      render();
+      return res;
+    }
+
+    if (!res || !res.ok) {
+      S.rowStatus[u.id] = { text: '接口失败，尝试页面兜底…' };
+      render();
+      res = await chrome.runtime
+        .sendMessage({
+          type: 'unfollowViaTab',
+          id: u.id,
+          screen_name: u.screen_name,
+          origin: location.origin,
+        })
+        .catch((err) => ({ ok: false, error: String(err) }));
+    }
+
+    if (res && res.ok) {
+      S.st = E.recordUnfollow(S.st, u, Date.now());
+      S.sel.delete(u.id);
+      delete S.rowStatus[u.id];
+      await saveState();
+      render();
+      return { ok: true };
+    }
+
+    S.rowStatus[u.id] = {
+      text: '失败：' + ((res && res.error) || '未知错误'),
+      err: true,
+    };
+    render();
+    return res || { ok: false, error: '未知错误' };
+  }
+
+  async function unfollowSingle(u) {
+    if (S.bulk) return;
+    if (S.st.whitelist[u.id]) {
+      setProg(`@${u.screen_name} 在白名单保护中，已阻止取关`, true);
+      return;
+    }
+    const quota = E.getDailyQuota(S.st, Date.now());
+    if (quota.reached) {
+      setProg(`已达今日安全取关上限（${quota.used}/${quota.limit}），请明天再继续或调整设置`, true);
+      return;
+    }
+    if (!confirm(`确定取关 @${u.screen_name}？（今日已取关 ${quota.used}/${quota.limit}）`)) return;
+    await executeSingleUnfollow(u);
+  }
+
+  async function bulkUnfollow() {
+    if (S.bulk) {
+      S.stopBulk = true;
+      R.bulkBtn.textContent = '正在停止…';
+      return;
+    }
+    const quota = E.getDailyQuota(S.st, Date.now());
+    if (quota.reached) {
+      setProg(`已达今日安全取关上限（${quota.used}/${quota.limit}），已阻止批量操作`, true);
+      return;
+    }
+
+    const selected = (S.shownList || currentFilteredList()).filter(
+      (u) => S.sel.has(u.id) && !S.st.whitelist[u.id]
+    );
+    if (!selected.length) {
+      setProg('请先勾选要取关的账号');
+      return;
+    }
+
+    const cfg = S.st.settings;
+    const allowedCount = Math.min(selected.length, quota.remaining);
+    const todo = selected.slice(0, allowedCount);
+    const avgSec = (cfg.delayMinSec + cfg.delayMaxSec) / 2;
+    const estText = fmtDur(todo.length * avgSec * 1000);
+
+    let confirmMsg = `准备取关 ${todo.length} 个账号：\n`;
+    if (selected.length > allowedCount) {
+      confirmMsg += `（已按今日剩余配额自动截断，原勾选 ${selected.length} 个，本次最多执行 ${allowedCount} 个）\n`;
+    }
+    confirmMsg += `• 随机间隔：${cfg.delayMinSec}-${cfg.delayMaxSec} 秒/个\n`;
+    confirmMsg += `• 预计耗时：约 ${estText}\n`;
+    confirmMsg += `• 今日配额：${quota.used}/${quota.limit}\n确定开始？`;
+
+    if (!confirm(confirmMsg)) return;
+
+    S.bulk = true;
+    S.stopBulk = false;
+    R.bulkBtn.textContent = '停止取关';
+
+    let okCount = 0;
+    let failCount = 0;
+    let consecutiveFail = 0;
+    let haltedReason = '';
+
+    for (let i = 0; i < todo.length && !S.stopBulk; i++) {
+      setProg(`批量取关 ${i + 1}/${todo.length}（成功 ${okCount}，失败 ${failCount}）`);
+      const r = await executeSingleUnfollow(todo[i]);
+      if (r && r.ok) {
+        okCount++;
+        consecutiveFail = 0;
+      } else {
+        failCount++;
+        consecutiveFail++;
+        if (r && r.rateLimited) {
+          haltedReason = '检测到 X 接口限流 (429)，已自动熔断暂停';
+          break;
+        }
+        if (r && r.quotaReached) {
+          haltedReason = '已达到今日安全上限，自动停止';
+          break;
+        }
+        if (consecutiveFail >= cfg.maxConsecutiveErrors) {
+          haltedReason = `连续失败 ${consecutiveFail} 次，已触发风控熔断`;
+          break;
+        }
+      }
+
+      if (i < todo.length - 1 && !S.stopBulk) {
+        const delayMs =
+          (cfg.delayMinSec + Math.random() * (cfg.delayMaxSec - cfg.delayMinSec)) * 1000;
+        const end = Date.now() + delayMs;
+        while (!S.stopBulk && Date.now() < end) {
+          const left = Math.ceil((end - Date.now()) / 1000);
+          setProg(
+            `批量取关 ${i + 1}/${todo.length}（成功 ${okCount}，失败 ${failCount}）· 安全等待 ${left}s`
+          );
+          await sleep(Math.min(500, end - Date.now()));
+        }
+      }
+    }
+
+    S.bulk = false;
+    R.bulkBtn.textContent = '取关选中';
+    if (haltedReason) {
+      setProg(`${haltedReason}（本次成功 ${okCount}，失败 ${failCount}）`, true);
+    } else {
+      setProg(
+        `批量取关结束：成功 ${okCount}，失败 ${failCount}${S.stopBulk ? '（已手动停止）' : ''}`
+      );
+    }
+    render();
+  }
+
+  // ---------- 导出 CSV & JSON 备份 ----------
+  function downloadBlob(blob, filename) {
+    const a = h('a', {
+      href: URL.createObjectURL(blob),
+      download: filename,
+    });
+    document.body.append(a);
+    a.click();
+    a.remove();
+  }
+
+  function exportCsv() {
+    const list = S.shownList || currentFilteredList();
+    if (!list.length) {
+      setProg('当前列表为空，无可导出数据');
+      return;
+    }
+    const csv = E.buildCsv(list, S.tab, location.origin);
+    const TAB_NAME = { unf: '取关了我', nfb: '未回关', mut: '互关列表', wl: '白名单' };
+    const dateTag = E.localDateKey(Date.now());
+    downloadBlob(
+      new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+      `x-mutual-radar-${TAB_NAME[S.tab] || S.tab}-${dateTag}.csv`
+    );
+    setProg(`已导出 ${list.length} 条记录到 CSV`);
+  }
+
+  function exportJsonBackup() {
+    const handle = getMyHandle() || viewerId || 'account';
+    const payload = E.exportBackup(S.st, { viewerId, handle });
+    const json = JSON.stringify(payload, null, 2);
+    const dateTag = E.localDateKey(Date.now());
+    downloadBlob(
+      new Blob([json], { type: 'application/json;charset=utf-8' }),
+      `x-mutual-radar-backup-${handle}-${dateTag}.json`
+    );
+    setProg('已导出 JSON 基线备份文件');
+  }
+
+  // ---------- 启动入口 ----------
+  async function init() {
+    for (let i = 0; i < 40 && !(viewerId = getViewerId()); i++) {
+      await sleep(500);
+    }
+    if (!viewerId) return;
+
+    S.st = await loadState();
+
+    const applyEnabled = (enabled, openPanel) => {
+      if (enabled) {
+        if (!root.isConnected) {
+          document.body.append(root);
+          applyTheme();
+          chrome.storage.local.get(DOCK_Y_KEY).then((res) => {
+            const ratio = res[DOCK_Y_KEY];
+            placeDock(typeof ratio === 'number' ? ratio * window.innerHeight : null);
+          });
+          updateBadge();
+        }
+        if (openPanel) togglePanel(true);
+      } else {
+        if (S.scanning) stopScan();
+        if (S.bulk) S.stopBulk = true;
+        togglePanel(false);
+        root.remove();
+      }
+    };
+
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'local' && changes[ENABLE_KEY]) {
+        applyEnabled(!!changes[ENABLE_KEY].newValue, true);
+      }
+    });
+
+    const initFlag = await chrome.storage.local.get(ENABLE_KEY);
+    applyEnabled(!!initFlag[ENABLE_KEY], false);
+    if (!initFlag[ENABLE_KEY]) return;
+
+    if (sessionStorage.getItem('xmr_autoscan')) {
+      sessionStorage.removeItem('xmr_autoscan');
+      togglePanel(true);
+      setProg('等待关注列表加载…');
+      await waitForSelector('[data-testid="UserCell"]', 15000);
+      await sleep(900);
+      startScan();
+    }
+  }
+
+  init();
+})();
