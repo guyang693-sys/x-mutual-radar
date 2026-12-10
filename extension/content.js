@@ -11,7 +11,11 @@
   const SRC_OUT = 'xmr-page';
   const ENABLE_KEY = 'xmr_enabled';
   const DOCK_Y_KEY = 'xmr_dock_y';
+  const DOCK_POS_KEY = 'xmr_dock_pos';
+  const PANEL_POS_KEY = 'xmr_panel_pos';
+  const PANEL_OPEN_KEY = 'xmr_panel_open';
   const PAGE_SIZE = 100;
+  let radarEnabled = false;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -247,7 +251,19 @@
   // ---------- 悬浮雷达球 ----------
   const RING_R = 25;
   const RING_C = 2 * Math.PI * RING_R;
-  const DOCK = { y: null };
+  const DOCK = { x: null, y: null };
+  const PANEL_POS = { x: null, y: null, custom: false };
+
+  function disableRadar() {
+    radarEnabled = false;
+    if (S.scanning) stopScan();
+    if (S.bulk) S.stopBulk = true;
+    if (R.card) hideCard(true);
+    if (R.panel) R.panel.hidden = true;
+    if (R.dock) R.dock.classList.remove('open');
+    chrome.storage.local.set({ [ENABLE_KEY]: false, [PANEL_OPEN_KEY]: false }).catch(() => {});
+    root.remove();
+  }
 
   function buildDock() {
     const icon = svg(
@@ -268,44 +284,91 @@
 
     R.fabPct = h('span', { class: 'xmr-fab-pct' });
     R.fabBadge = h('span', { class: 'xmr-fab-badge', hidden: true });
-    R.fabTip = h('span', { class: 'xmr-fab-tip' }, '互关雷达');
+    R.fabTip = h('span', { class: 'xmr-fab-tip' }, '互关雷达（可拖动）');
+    R.fabClose = h(
+      'button',
+      {
+        class: 'xmr-fab-close',
+        type: 'button',
+        title: '关闭悬浮雷达',
+        'aria-label': '关闭悬浮雷达',
+        onpointerdown: (e) => e.stopPropagation(),
+        onclick: (e) => {
+          e.stopPropagation();
+          disableRadar();
+        },
+      },
+      '×'
+    );
     R.fab = h('button', { class: 'xmr-fab', type: 'button', 'aria-label': '互关雷达 for X' }, ring, icon, R.fabPct);
-    R.dock = h('div', { class: 'xmr-dock' }, R.fabTip, R.fab, R.fabBadge);
+    R.dock = h('div', { class: 'xmr-dock' }, R.fabTip, R.fab, R.fabBadge, R.fabClose);
 
     bindDockDrag();
     return R.dock;
   }
 
-  function placeDock(y) {
+  function placeDock(x, y) {
     if (!R.dock) return;
-    const max = window.innerHeight - 56 - 12;
-    DOCK.y = Math.max(12, Math.min(max, y == null ? window.innerHeight - 56 - 96 : y));
+    const maxX = Math.max(8, window.innerWidth - 56 - 8);
+    const maxY = Math.max(8, window.innerHeight - 56 - 8);
+    const defX = window.innerWidth - 56 - 20;
+    const defY = window.innerHeight - 56 - 136;
+    DOCK.x = Math.max(8, Math.min(maxX, x == null ? defX : x));
+    DOCK.y = Math.max(8, Math.min(maxY, y == null ? defY : y));
+    R.dock.style.left = DOCK.x + 'px';
     R.dock.style.top = DOCK.y + 'px';
+    R.dock.classList.toggle('left-side', DOCK.x < window.innerWidth / 2);
     placePanel();
   }
 
   function placePanel() {
     if (!R.panel || R.panel.hidden) return;
+    const margin = 8;
+    const pw = R.panel.offsetWidth || 440;
     const ph = R.panel.offsetHeight || 640;
-    const dockY = DOCK.y == null ? window.innerHeight - 56 - 96 : DOCK.y;
-    const top = Math.max(12, Math.min(window.innerHeight - ph - 12, dockY + 56 - ph));
-    R.panel.style.top = top + 'px';
+    const maxX = Math.max(margin, window.innerWidth - pw - margin);
+    const maxY = Math.max(margin, window.innerHeight - ph - margin);
+
+    let left;
+    let top;
+    if (PANEL_POS.custom && PANEL_POS.x != null && PANEL_POS.y != null) {
+      left = PANEL_POS.x;
+      top = PANEL_POS.y;
+    } else {
+      const dockX = DOCK.x == null ? window.innerWidth - 56 - 20 : DOCK.x;
+      const dockY = DOCK.y == null ? window.innerHeight - 56 - 136 : DOCK.y;
+      if (dockX > window.innerWidth / 2) {
+        left = dockX - pw - 12;
+      } else {
+        left = dockX + 56 + 12;
+      }
+      if (left < margin || left > maxX) {
+        left = dockX > window.innerWidth / 2 ? margin : maxX;
+      }
+      top = dockY + 56 - ph;
+    }
+
+    PANEL_POS.x = Math.max(margin, Math.min(maxX, left));
+    PANEL_POS.y = Math.max(margin, Math.min(maxY, top));
+    R.panel.style.left = PANEL_POS.x + 'px';
+    R.panel.style.top = PANEL_POS.y + 'px';
   }
 
   function bindDockDrag() {
     let drag = null;
     R.fab.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
-      drag = { y: e.clientY, top: DOCK.y, moved: false };
+      drag = { sx: e.clientX, sy: e.clientY, left: DOCK.x, top: DOCK.y, moved: false };
       R.fab.setPointerCapture(e.pointerId);
     });
     R.fab.addEventListener('pointermove', (e) => {
       if (!drag) return;
-      const dy = e.clientY - drag.y;
-      if (!drag.moved && Math.abs(dy) < 5) return;
+      const dx = e.clientX - drag.sx;
+      const dy = e.clientY - drag.sy;
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
       drag.moved = true;
       R.dock.classList.add('dragging');
-      placeDock(drag.top + dy);
+      placeDock(drag.left + dx, drag.top + dy);
     });
     R.fab.addEventListener('pointerup', () => {
       if (!drag) return;
@@ -313,7 +376,14 @@
       drag = null;
       R.dock.classList.remove('dragging');
       if (moved) {
-        chrome.storage.local.set({ [DOCK_Y_KEY]: DOCK.y / window.innerHeight }).catch(() => {});
+        chrome.storage.local
+          .set({
+            [DOCK_POS_KEY]: {
+              xRatio: DOCK.x / Math.max(1, window.innerWidth),
+              yRatio: DOCK.y / Math.max(1, window.innerHeight),
+            },
+          })
+          .catch(() => {});
       } else {
         togglePanel();
       }
@@ -322,7 +392,50 @@
       drag = null;
       R.dock.classList.remove('dragging');
     });
-    window.addEventListener('resize', () => placeDock(DOCK.y));
+    window.addEventListener('resize', () => {
+      if (DOCK.x != null && DOCK.y != null) placeDock(DOCK.x, DOCK.y);
+      else placePanel();
+    });
+  }
+
+  function bindPanelDrag(headEl) {
+    let drag = null;
+    headEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || e.target.closest('button')) return;
+      drag = {
+        sx: e.clientX,
+        sy: e.clientY,
+        left: PANEL_POS.x != null ? PANEL_POS.x : R.panel.offsetLeft,
+        top: PANEL_POS.y != null ? PANEL_POS.y : R.panel.offsetTop,
+        moved: false,
+      };
+      headEl.setPointerCapture(e.pointerId);
+    });
+    headEl.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.sx;
+      const dy = e.clientY - drag.sy;
+      if (!drag.moved && Math.hypot(dx, dy) < 3) return;
+      drag.moved = true;
+      PANEL_POS.custom = true;
+      PANEL_POS.x = drag.left + dx;
+      PANEL_POS.y = drag.top + dy;
+      R.panel.classList.add('dragging');
+      placePanel();
+    });
+    const finishDrag = () => {
+      if (!drag) return;
+      const moved = drag.moved;
+      drag = null;
+      R.panel.classList.remove('dragging');
+      if (moved) {
+        chrome.storage.local
+          .set({ [PANEL_POS_KEY]: { x: PANEL_POS.x, y: PANEL_POS.y } })
+          .catch(() => {});
+      }
+    };
+    headEl.addEventListener('pointerup', finishDrag);
+    headEl.addEventListener('pointercancel', finishDrag);
   }
 
   function updateBadge() {
@@ -406,25 +519,46 @@
   // ---------- 主面板 DOM 骨架 ----------
   const root = h('div', { id: 'xmr-root' });
 
-  const panel = h(
+  const panelHead = h(
     'div',
-    { class: 'xmr-panel', hidden: true },
-    // 头部
+    { class: 'xmr-head', title: '按住此处可自由拖动面板位置' },
     h(
       'div',
-      { class: 'xmr-head' },
+      null,
+      h('div', { class: 'xmr-title' }, '互关雷达 for X', h('span', { class: 'xmr-ver' }, 'v1.0')),
+      ref('sub', h('div', { class: 'xmr-sub' }))
+    ),
+    h(
+      'div',
+      { class: 'xmr-head-acts' },
       h(
-        'div',
-        null,
-        h('div', { class: 'xmr-title' }, '互关雷达 for X', h('span', { class: 'xmr-ver' }, 'v1.0')),
-        ref('sub', h('div', { class: 'xmr-sub' }))
+        'button',
+        {
+          class: 'xmr-x',
+          type: 'button',
+          title: '收起为悬浮球 (Esc)',
+          onclick: () => togglePanel(false),
+        },
+        '—'
       ),
       h(
         'button',
-        { class: 'xmr-x', type: 'button', title: '收起面板', onclick: () => togglePanel(false) },
+        {
+          class: 'xmr-x close',
+          type: 'button',
+          title: '彻底关闭悬浮雷达（可在浏览器工具栏重新开启）',
+          onclick: () => disableRadar(),
+        },
         '×'
       )
-    ),
+    )
+  );
+  bindPanelDrag(panelHead);
+
+  const panel = h(
+    'div',
+    { class: 'xmr-panel', hidden: true },
+    panelHead,
     // 仪表盘概览
     ref('statsBar', h('div', { class: 'xmr-stats' })),
     // 扫描控制栏
@@ -701,17 +835,26 @@
     R.prog.classList.toggle('err', S.progressErr);
   }
 
-  function togglePanel(force) {
+  function togglePanel(force, persist = true) {
     const show = force === undefined ? R.panel.hidden : force;
     R.panel.hidden = !show;
     if (!show && R.card) hideCard(true);
     R.dock.classList.toggle('open', show);
+    if (persist) {
+      chrome.storage.local.set({ [PANEL_OPEN_KEY]: show }).catch(() => {});
+    }
     if (show) {
       applyTheme();
       render();
       placePanel();
     }
   }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && radarEnabled && R.panel && !R.panel.hidden) {
+      togglePanel(false);
+    }
+  });
 
   function resetPaging() {
     S.limit = PAGE_SIZE;
@@ -806,8 +949,8 @@
       h('div', { class: 'xmr-stat' }, h('span', { class: 'k' }, '未回关'), h('b', null, String(nfbN))),
       h(
         'div',
-        { class: 'xmr-stat ' + quotaClass, title: '每日安全取关配额，可在「设置与日志」修改上限' },
-        h('span', { class: 'k' }, '今日取关'),
+        { class: 'xmr-stat ' + quotaClass, title: '今日通过本插件取消关注的清理配额，可在「设置与日志」修改上限' },
+        h('span', { class: 'k' }, '今日清理配额'),
         h('b', null, `${quota.used}/${quota.limit}`)
       )
     );
@@ -1830,6 +1973,18 @@
     setProg('已导出 JSON 基线备份文件');
   }
 
+  // ---------- 挂载守护：防止 X SPA 页面切屏导致节点脱离 ----------
+  const rootObserver = new MutationObserver(() => {
+    if (radarEnabled && !root.isConnected && document.documentElement) {
+      document.documentElement.append(root);
+      applyTheme();
+      if (DOCK.x != null && DOCK.y != null) placeDock(DOCK.x, DOCK.y);
+    }
+  });
+  if (document.documentElement) {
+    rootObserver.observe(document.documentElement, { childList: true });
+  }
+
   // ---------- 启动入口 ----------
   async function init() {
     for (let i = 0; i < 40 && !(viewerId = getViewerId()); i++) {
@@ -1839,40 +1994,72 @@
 
     S.st = await loadState();
 
-    const applyEnabled = (enabled, openPanel) => {
-      if (enabled) {
+    const applySavedPositions = (prefs) => {
+      const pos = prefs[DOCK_POS_KEY];
+      const legacyY = prefs[DOCK_Y_KEY];
+      if (pos && typeof pos.xRatio === 'number' && typeof pos.yRatio === 'number') {
+        placeDock(pos.xRatio * window.innerWidth, pos.yRatio * window.innerHeight);
+      } else if (typeof legacyY === 'number') {
+        placeDock(null, legacyY * window.innerHeight);
+      } else {
+        placeDock(null, null);
+      }
+
+      const pPos = prefs[PANEL_POS_KEY];
+      if (pPos && typeof pPos.x === 'number' && typeof pPos.y === 'number') {
+        PANEL_POS.custom = true;
+        PANEL_POS.x = pPos.x;
+        PANEL_POS.y = pPos.y;
+      }
+    };
+
+    const applyEnabled = (enabled, openPanel, prefs) => {
+      radarEnabled = !!enabled;
+      if (radarEnabled) {
         if (!root.isConnected) {
-          document.body.append(root);
+          (document.documentElement || document.body).append(root);
           applyTheme();
-          chrome.storage.local.get(DOCK_Y_KEY).then((res) => {
-            const ratio = res[DOCK_Y_KEY];
-            placeDock(typeof ratio === 'number' ? ratio * window.innerHeight : null);
-          });
+          if (prefs) {
+            applySavedPositions(prefs);
+          } else {
+            chrome.storage.local
+              .get([DOCK_POS_KEY, DOCK_Y_KEY, PANEL_POS_KEY])
+              .then(applySavedPositions)
+              .catch(() => placeDock(null, null));
+          }
           updateBadge();
         }
         if (!S.myHandle) resolveMyHandle().then(() => render());
-        if (openPanel) togglePanel(true);
+        if (openPanel) togglePanel(true, true);
       } else {
         if (S.scanning) stopScan();
         if (S.bulk) S.stopBulk = true;
-        togglePanel(false);
+        togglePanel(false, false);
         root.remove();
       }
     };
 
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area === 'local' && changes[ENABLE_KEY]) {
-        applyEnabled(!!changes[ENABLE_KEY].newValue, true);
+        applyEnabled(!!changes[ENABLE_KEY].newValue, !!changes[ENABLE_KEY].newValue, null);
       }
     });
 
-    const initFlag = await chrome.storage.local.get(ENABLE_KEY);
-    applyEnabled(!!initFlag[ENABLE_KEY], false);
-    if (!initFlag[ENABLE_KEY]) return;
+    const prefs = await chrome.storage.local.get([
+      ENABLE_KEY,
+      PANEL_OPEN_KEY,
+      DOCK_POS_KEY,
+      DOCK_Y_KEY,
+      PANEL_POS_KEY,
+    ]);
+    const isEnabled = !!prefs[ENABLE_KEY];
+    const shouldReopen = !!prefs[PANEL_OPEN_KEY];
+    applyEnabled(isEnabled, isEnabled && shouldReopen, prefs);
+    if (!isEnabled) return;
 
     if (sessionStorage.getItem('xmr_autoscan')) {
       sessionStorage.removeItem('xmr_autoscan');
-      togglePanel(true);
+      togglePanel(true, true);
       setProg('等待关注列表加载…');
       await waitForSelector('[data-testid="UserCell"]', 15000);
       await sleep(900);

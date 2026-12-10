@@ -36,6 +36,12 @@ chrome.runtime.onStartup.addListener(() => {
   syncActionBadge().catch(() => {});
 });
 
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes[ENABLE_KEY]) {
+    syncActionBadge().catch(() => {});
+  }
+});
+
 async function unfollowViaTab({ id, screen_name, origin }) {
   const key = 'xmr_tab_' + String(id);
   await chrome.storage.local.remove(key);

@@ -43,11 +43,11 @@
 /* ---------- 右下角悬浮雷达按钮 ---------- */
 .xmr-dock {
   position: fixed;
-  right: 18px;
   z-index: 2147483000;
   width: 56px;
   height: 56px;
   user-select: none;
+  touch-action: none;
 }
 
 .xmr-fab {
@@ -55,26 +55,65 @@
   width: 56px;
   height: 56px;
   border-radius: 50%;
-  border: 1px solid var(--xmr-border);
-  background: var(--xmr-bg);
-  color: var(--xmr-fg);
-  box-shadow: var(--xmr-shadow);
-  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: linear-gradient(135deg, #0d3b66 0%, #1d9bf0 100%);
+  color: #ffffff;
+  box-shadow: 0 6px 20px rgba(29, 155, 240, 0.42);
+  cursor: grab;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 0;
-  transition: transform 0.18s ease, background 0.18s ease;
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+.xmr-dock.dragging .xmr-fab {
+  cursor: grabbing;
 }
 
 .xmr-fab:hover {
-  transform: scale(1.05);
+  transform: scale(1.06);
+  box-shadow: 0 8px 24px rgba(29, 155, 240, 0.56);
 }
 
 .xmr-dock.open .xmr-fab {
   background: var(--xmr-pri);
   color: #fff;
-  border-color: var(--xmr-pri);
+  border-color: #ffffff;
+  box-shadow: 0 0 0 3px rgba(29, 155, 240, 0.32), 0 8px 24px rgba(29, 155, 240, 0.5);
+}
+
+.xmr-fab-close {
+  position: absolute;
+  top: -4px;
+  left: -4px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: rgba(15, 20, 25, 0.88);
+  color: #fff;
+  font-size: 12px;
+  line-height: 16px;
+  padding: 0;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+
+.xmr-dock:hover .xmr-fab-close,
+.xmr-fab-close:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.xmr-fab-close:hover {
+  background: var(--xmr-danger);
+  border-color: var(--xmr-danger);
 }
 
 .xmr-ico {
@@ -131,7 +170,7 @@
   position: absolute;
   font-size: 11px;
   font-weight: 700;
-  color: var(--xmr-pri);
+  color: #ffffff;
   pointer-events: none;
 }
 
@@ -180,14 +219,18 @@
   opacity: 1;
 }
 
+.xmr-dock.left-side .xmr-fab-tip {
+  right: auto;
+  left: 64px;
+}
+
 /* ---------- 主侧边面板 ---------- */
 .xmr-panel {
   position: fixed;
-  right: 84px;
   z-index: 2147482999;
   width: 440px;
-  max-width: calc(100vw - 100px);
-  height: min(680px, calc(100vh - 24px));
+  max-width: calc(100vw - 16px);
+  height: min(680px, calc(100vh - 16px));
   background: var(--xmr-bg);
   color: var(--xmr-fg);
   border: 1px solid var(--xmr-border);
@@ -204,6 +247,18 @@
   justify-content: space-between;
   padding: 12px 14px 10px;
   border-bottom: 1px solid var(--xmr-border);
+  cursor: grab;
+  user-select: none;
+}
+
+.xmr-panel.dragging .xmr-head {
+  cursor: grabbing;
+}
+
+.xmr-head-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .xmr-title {
@@ -243,6 +298,11 @@
 .xmr-x:hover {
   background: var(--xmr-hover);
   color: var(--xmr-fg);
+}
+
+.xmr-x.close:hover {
+  background: rgba(244, 33, 46, 0.14);
+  color: var(--xmr-danger);
 }
 
 /* ---------- 仪表盘概览 ---------- */
